@@ -181,7 +181,8 @@
     if (!ref) return null;
     const tranches = (Array.isArray(raw.tranches) ? raw.tranches : []).map(t => ({
       id: String(t.id || uid()), dropPct: Math.max(0, num(t.dropPct, 0)), ticker: String(t.ticker || '').trim().toUpperCase(),
-      amountTwd: num(t.amountTwd, 0), doneAt: t.doneAt ? normalizeTime(t.doneAt) : ''
+      amountTwd: num(t.amountTwd, 0), doneAt: t.doneAt ? normalizeTime(t.doneAt) : '',
+      tradeId: t.doneAt && t.tradeId ? String(t.tradeId) : ''   // the purchase that filled it, when recorded together
     })).filter(t => t.ticker && t.amountTwd > 0).sort((a, b) => a.dropPct - b.dropPct);
     const limits = (Array.isArray(raw.limits) ? raw.limits : []).map(l => ({
       id: String(l.id || uid()), name: String(l.name || ''), tickers: (Array.isArray(l.tickers) ? l.tickers : String(l.tickers || '').split(/[\s,，、]+/)).map(x => String(x).trim().toUpperCase()).filter(Boolean),
@@ -216,6 +217,7 @@
   // A plan may carry a deadline: tranches the price never reached by then unlock
   // one at a time, every `everyMonths` months, starting on the deadline, so a
   // market that keeps rising does not leave the money idle forever.
+  // gapPct is how far today's price still has to fall to reach the trigger.
   function planStatus(db, p, now = Date.now()) {
     const pool = p.totalAssets;
     const today = taipeiDate(now);
@@ -232,7 +234,7 @@
         // Time unlocks only count tranches still waiting on price, in drop order.
         const dueDate = pl.deadline && !done && !byPrice ? addMonthsDate(pl.deadline, (k++) * (pl.everyMonths || 1)) : '';
         const byTime = Boolean(dueDate) && today >= dueDate;
-        return { ...t, triggerPrice: trigger, reached: byPrice || byTime, reachedBy: byPrice ? 'price' : byTime ? 'time' : '', dueDate, done, gapPct: isNum(price) && trigger > 0 ? (price / trigger - 1) * 100 : NaN };
+        return { ...t, triggerPrice: trigger, reached: byPrice || byTime, reachedBy: byPrice ? 'price' : byTime ? 'time' : '', dueDate, done, gapPct: isNum(price) && trigger > 0 ? (1 - trigger / price) * 100 : NaN };
       });
       const ready = tranches.filter(t => t.reached && !t.done);
       const next = tranches.find(t => !t.reached && !t.done) || null;
@@ -276,6 +278,8 @@
     const realized = [];
     const roundTrips = [];
     const issues = [];
+    const issueIds = [];   // the trades behind `issues`, in the same order
+    const report = (t, text) => { issues.push(text); issueIds.push(t.id); };
     const trades = validTrades(db).map((t, i) => ({ t, i }))
       .sort((a, b) => time(a.t.date) - time(b.t.date) || a.i - b.i).map(x => x.t);
 
@@ -297,14 +301,14 @@
         else r.riskKnown = false;
         p.qty += t.qty; p.costBase += base; p.costTwd += twd;
       } else if (t.side === 'SELL') {
-        if (t.qty > p.qty + 1e-9) { issues.push(`${t.ticker} ${t.date.slice(0, 10)} 賣出 ${t.qty} 股，但當時只持有 ${round(p.qty, 4)} 股，這筆未計入損益`); continue; }
+        if (t.qty > p.qty + 1e-9) { report(t, `${t.ticker} ${t.date.slice(0, 10)} 賣出 ${t.qty} 股，但當時只持有 ${round(p.qty, 4)} 股，這筆未計入損益`); continue; }
         const share = t.qty / p.qty;
         const costBase = p.costBase * share, costTwd = p.costTwd * share;
         const calcBase = t.qty * t.price - tradeFees(t) - costBase;
         const calcTwd = tradeTwd(t) - costTwd;
         const r = active.get(key);
         const whole = t.brokerPnlScope === 'position';
-        if (whole && Math.abs(p.qty - t.qty) > 1e-8) { issues.push(`${t.ticker}：整輪券商損益只能填在最後一筆平倉`); continue; }
+        if (whole && Math.abs(p.qty - t.qty) > 1e-8) { report(t, `${t.ticker}：整輪券商損益只能填在最後一筆平倉`); continue; }
         // A whole-position broker total settles the round trip once; earlier partial
         // sells already booked their share, so only the remainder is allocated here.
         const pnlBase = isNum(t.brokerPnlBase) ? t.brokerPnlBase - (whole ? r.realizedBase : 0) : calcBase;
@@ -328,7 +332,7 @@
       }
     }
     const open = [...positions.values()].filter(p => p.qty > 1e-9);
-    return { open, realized, roundTrips, issues };
+    return { open, realized, roundTrips, issues, issueIds };
   }
 
   /* ---------- valuation with price / FX split ---------- */
@@ -417,11 +421,17 @@
     const counted = funding.filter(e => time(e.date) <= at);
     const later = funding.filter(e => time(e.date) > at);
     const netFunding = sum(counted, e => e.signed);
+    // Money taken back out is shown on its own line, not as a negative source.
     const bySource = {};
-    for (const e of counted) { const k = e.source || 'other'; bySource[k] = (bySource[k] || 0) + e.signed; }
+    let withdrawn = 0;
+    for (const e of counted) {
+      if (e.signed < 0) { withdrawn -= e.signed; continue; }
+      const k = e.source || 'other';
+      bySource[k] = (bySource[k] || 0) + e.signed;
+    }
     return {
       configured: Boolean(latest), latest, funding, counted, later,
-      netFunding, laterFunding: sum(later, e => e.signed), bySource,
+      netFunding, laterFunding: sum(later, e => e.signed), bySource, withdrawn,
       // Money sent after the snapshot is not in the snapshot yet, but it is still an asset.
       value: latest ? latest.totalTwd + sum(later, e => e.signed) : NaN,
       pnl: latest ? latest.totalTwd - netFunding : NaN,
@@ -545,6 +555,7 @@
       const t = next.trades.find(x => x.id === id);
       t.fx = rate; t.fxStatus = 'final'; t.settledAt = settledAt;
       t.settlementTwd = tradeBaseAmount(t) * rate;
+      delete t.unsettledFrom;
     }
     return { db: next, rate, netBase, netTwd: netBase * rate, warnings };
   }
@@ -678,8 +689,11 @@
       if (pl.deadline && !pl.expired && pl.daysLeft <= 7 && pl.remaining > 0) add('info', `${pl.name} 再 ${pl.daysLeft} 天到截止日，之後沒跌到的加碼點會改成每 ${pl.everyMonths} 個月買一批`, 'plan');
       for (const l of pl.limits) if (l.over) add('info', `「${l.name || l.tickers.join('、')}」佔投資池 ${l.pct.toFixed(1)}%，超過你設的 ${l.maxPct}%`, 'plan');
     }
+    // Within a level, things that need a decision come before data that is merely old.
     const rank = { critical: 0, warning: 1, info: 2 };
-    return out.sort((a, b) => rank[a.level] - rank[b.level]);
+    const first = { plan: 0, backup: 1, capital: 2 };
+    const order = a => first[a.action] ?? 3;
+    return out.sort((a, b) => rank[a.level] - rank[b.level] || order(a) - order(b));
   }
 
   /* ---------- net-asset history (one point per Taipei day) ---------- */

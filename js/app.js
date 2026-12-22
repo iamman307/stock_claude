@@ -1,29 +1,43 @@
-/* Stock Claude — user interface. All numbers come from Core; this file only
-   renders them and turns form input into new database states. */
+/* Stock Claude — user interface. All numbers come from Core and every change to
+   the data goes through Edit; this file only renders and reads forms. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.4.0';
   const C = window.Core;
+  const E = window.Edit;
+  const PAGE = 50;                 // rows a long list shows at a time
   const store = window.Storage.createStore(window.localStorage);
   const $ = id => document.getElementById(id);
 
   let loaded = store.load();
   let db = loaded.db;
   let loadWarnings = loaded.warnings || [];
-  const ui = { view: 'overview', perf: 'swing', holdFilter: 'all', tradeFilter: 'all', tradeQuery: '', busy: false };
+  const ui = {
+    view: 'overview', perf: 'swing', holdFilter: 'all', tradeFilter: 'all', tradeQuery: '',
+    tradeLimit: PAGE, eventLimit: 10, allAlerts: false,
+    open: new Set(),               // disclosure sections the owner has opened
+    picks: new Set(),              // pending trades ticked for settlement
+    busy: false, refreshAgain: false,
+    checkedAt: 0                   // when prices were last looked up
+  };
+  let current = null;              // the portfolio computed at the last render, in step with `db`
 
   /* ---------- formatting ---------- */
   const esc = v => String(v ?? '').replace(/[&<>'"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[c]));
   const ok = v => typeof v === 'number' && Number.isFinite(v);
   const nf = (d = 0) => new Intl.NumberFormat('zh-TW', { minimumFractionDigits: d, maximumFractionDigits: d });
-  const money = (v, d = 0) => (ok(v) ? nf(d).format(v) : '—');
-  const twd = v => (ok(v) ? 'NT$' + money(v) : '—');
-  const signed = (v, d = 0) => (ok(v) ? (v > 0 ? '+' : v < 0 ? '−' : '') + nf(d).format(Math.abs(v)) : '—');
-  const pct = (v, d = 2) => (ok(v) ? (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(d) + '%' : '—');
-  const tone = v => (!ok(v) || Math.abs(v) < 0.5 ? '' : v > 0 ? 'up' : 'down');
+  const money = (v, d = 0) => (ok(v) ? nf(d).format(v).replace('-', '−') : '—');
+  // A value that shows as zero carries neither a sign nor a colour.
+  const signOf = (v, d) => (Number(Math.abs(v).toFixed(d)) === 0 ? '' : v > 0 ? '+' : '−');
+  const signed = (v, d = 0) => (ok(v) ? signOf(v, d) + nf(d).format(Math.abs(v)) : '—');
+  const pct = (v, d = 2) => (ok(v) ? signOf(v, d) + Math.abs(v).toFixed(d) + '%' : '—');
+  const FINE = 0.005;              // smallest visible step for percentages and USDT
+  const tone = (v, step = 0.5) => (!ok(v) || Math.abs(v) < step ? '' : v > 0 ? 'up' : 'down');
   const qty = v => (ok(v) ? nf(Number.isInteger(v) ? 0 : 4).format(v).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') : '—');
   const day = s => (s ? s.slice(0, 10).replace(/-/g, '/') : '—');
   const dayTime = s => (s ? s.slice(0, 16).replace('T', ' ').replace(/-/g, '/') : '—');
+  // In long lists the current year is left out, so a trade fits on one line.
+  const listTime = s => (s && s.slice(0, 4) === C.taipeiDate(Date.now()).slice(0, 4) ? dayTime(s).slice(5) : dayTime(s));
   const short = v => (Math.abs(v) >= 1e4 ? (v / 1e4).toFixed(Math.abs(v) >= 1e5 ? 0 : 1) + '萬' : String(Math.round(v)));
   const ago = iso => {
     const t = C.time(iso); if (!ok(t)) return '未記錄';
@@ -59,12 +73,26 @@
 
   /* ---------- persistence ---------- */
   function commit(next, reason, message) {
-    try {
-      db = store.save(next, reason);
-      render();
-      if (message) toast(message);
-      return true;
-    } catch (e) { showError(e.message); return false; }
+    try { db = store.save(next, reason); }
+    catch (e) {
+      if (e.code === window.Storage.CONFLICT) { syncFromStorage(); render(); }
+      showError(e.message);
+      return false;
+    }
+    // From here on the change is stored. A drawing problem must not look like a
+    // failed save, or the owner would enter the same record twice.
+    try { render(); } catch (e) { console.error(e); toast('已經存好，但畫面更新失敗，請重新打開 App'); return true; }
+    if (message) toast(message);
+    return true;
+  }
+
+  // The installed app and a browser tab share one storage. Pick up whatever the
+  // other window saved before showing or changing anything.
+  function syncFromStorage() {
+    if (!store.changedElsewhere()) return false;
+    loaded = store.load();
+    db = loaded.db; loadWarnings = loaded.warnings || [];
+    return true;
   }
 
   function recordNavQuietly(p) {
@@ -78,10 +106,11 @@
   /* ---------- rendering ---------- */
   function render() {
     applySettings();
+    current = null;
     if (store.mode === 'recovery') { renderRecovery(); return; }
     const empty = !db.trades.length && !db.cashEvents.length && !db.bank.snapshots.length;
     if (empty) { renderWelcome(); return; }
-    const p = C.portfolio(db);
+    const p = current = C.portfolio(db);
     recordNavQuietly(p);
     renderOverview(p); renderHoldings(p); renderTrades(p); renderPerformance(p); renderFunds(p); renderSettings();
   }
@@ -104,6 +133,9 @@
     `<li class="row ${cls}" ${attrs}>${lead}<div class="row-main"><div class="row-title">${title}</div>${sub ? `<div class="row-sub">${sub}</div>` : ''}</div>${end || end2 ? `<div class="row-end">${end}${end2}</div>` : ''}</li>`;
   const n = (v, cls = '') => `<span class="num ${cls}">${v}</span>`;
   const stat = (label, value, sub = '', cls = '') => `<div class="stat"><span>${label}</span><strong class="num ${cls}">${value}</strong>${sub ? `<small>${sub}</small>` : ''}</div>`;
+  // A folded list that stays open across re-renders.
+  const disclosure = (id, summary, body) => `<details class="more" data-disc="${id}"${ui.open.has(id) ? ' open' : ''}><summary>${summary}</summary>${body}</details>`;
+  const moreButton = (act, shown, total) => (total > shown ? `<button class="btn btn-more" data-act="${act}">${total - shown > PAGE ? `再顯示 ${PAGE} 筆（還有 ${total - shown} 筆）` : `顯示其餘 ${total - shown} 筆`}</button>` : '');
   const section = (title, body, { action = '', note = '' } = {}) =>
     `<section class="section"><div class="section-head"><h2>${title}</h2>${action}</div>${note ? `<p class="section-note">${note}</p>` : ''}${body}</section>`;
 
@@ -121,11 +153,16 @@
         <div class="legend">${parts.map(x => `<div class="legend-item"><i class="swatch" style="background:${COLORS[x.key]}"></i><span>${x.label}</span><strong class="num">${ok(x.value) ? short(x.value) + (total ? ` · ${Math.round(x.value / total * 100)}%` : '') : '—'}</strong></div>`).join('')}</div>
       </div>`;
     const list = C.alerts(db, p);
+    // Three is enough to act on; anything critical always shows, and folding a
+    // single line away would save nothing.
+    const few = Math.max(3, list.filter(a => a.level === 'critical').length);
+    const canFold = list.length > few + 1;
+    const shown = canFold && !ui.allAlerts ? list.slice(0, few) : list;
     const actions = { fx: ['更新', 'refresh'], quotes: ['更新', 'refresh'], bank: ['核對', 'bank'], binance: ['更新', 'binance'], backup: ['匯出', 'export'], settle: ['核銷', 'gotoTrades'], trades: ['查看', 'gotoTrades'], capital: ['查看', 'gotoFunds'], plan: ['查看', 'gotoFunds'] };
-    const alertsHtml = list.length ? `<div class="alerts">${list.map(a => {
+    const alertsHtml = list.length ? `<div class="alerts">${shown.map(a => {
       const act = actions[a.action];
       return `<div class="alert ${a.level}">${ICON[a.level]}<p>${esc(a.text)}</p>${act ? `<button class="btn btn-small" data-act="${act[1]}">${act[0]}</button>` : ''}</div>`;
-    }).join('')}</div>` : '';
+    }).join('')}${canFold ? `<button class="btn btn-more" data-act="alerts">${ui.allAlerts ? '收合提醒' : `還有 ${list.length - few} 則提醒`}</button>` : ''}</div>` : '';
 
     const pnl = `<ul class="rows">
       ${row({ title: '股票已實現', end: n(signed(p.stockRealized), tone(p.stockRealized)) })}
@@ -144,14 +181,15 @@
       ${row({ lead: `<i class="dot" style="background:${COLORS.cash}"></i>`, title: '交割戶', sub: p.bank.configured ? `預估，含 ${p.bank.pending.length} 筆待交割` : '尚未設定', end: n(money(p.cash)), cls: 'clickable', attrs: 'data-act="gotoFunds"' })}
     </ul>`;
 
-    const planCompact = C.planStatus(db, p).map(pl => section(esc(pl.name || pl.refTicker + ' 加碼計畫'), `<ul class="rows">${row({
-      title: `${esc(pl.refTicker)} 距高點 <span class="${tone(pl.drawdown)}">${ok(pl.drawdown) ? pl.drawdown.toFixed(1) + '%' : '—'}</span>`,
-      sub: pl.ready.length ? `${pl.ready.some(t => t.reachedBy === 'time') ? '已到截止日，照計畫買' : '已到加碼點'}：${pl.ready.map(t => `${esc(t.ticker)} ${money(t.amountTwd)}`).join('、')}` : pl.next ? `下一個加碼點 −${pl.next.dropPct}%（價格 ≤ ${money(pl.next.triggerPrice, 2)}，還要再跌 ${Math.abs(pl.next.gapPct).toFixed(1)}%）` : '所有加碼點都已執行',
+    // A plan with nothing left to buy has nothing to say here; it stays on the funds page.
+    const planCompact = C.planStatus(db, p).filter(pl => pl.remaining > 0).map(pl => section(esc(pl.name || pl.refTicker + ' 加碼計畫'), `<ul class="rows">${row({
+      title: `${esc(pl.refTicker)} 距高點 <span class="${tone(pl.drawdown, FINE)}">${pct(pl.drawdown, 1)}</span>`,
+      sub: pl.ready.length ? `${pl.ready.some(t => t.reachedBy === 'time') ? '已到截止日，照計畫買' : '已到加碼點'}：${pl.ready.map(t => `${esc(t.ticker)} ${money(t.amountTwd)}`).join('、')}` : pl.next ? `下一個加碼點 −${pl.next.dropPct}%（價格 ≤ ${money(pl.next.triggerPrice, 2)}，還要再跌 ${ok(pl.next.gapPct) ? pl.next.gapPct.toFixed(1) : '—'}%）` : '',
       end: n(money(pl.price, 2)), cls: 'clickable', attrs: 'data-act="gotoFunds"'
     })}</ul>`)).join('');
     $('view-overview').innerHTML = band + alertsHtml + planCompact +
       `<div class="two-col">${section('帳戶', accounts)}${section('損益構成', pnl)}</div>` +
-      section('資產走勢', '<div class="chart" id="navChart"></div>', { note: '每天第一次打開時自動記錄一筆總資產' });
+      section('資產走勢', '<div class="chart" id="navChart"></div>', { note: '每天自動記一筆總資產，以當天最後一次更新的數字為準' });
     Charts.lineChart($('navChart'), db.navHistory.map(x => ({ x: C.time(x.date), y: x.totalTwd, label: x.date.replace(/-/g, '/') })), {
       format: v => short(v), ariaLabel: '總資產走勢', emptyText: '從今天開始記錄，明天起就能看到走勢'
     });
@@ -180,7 +218,7 @@
   }
 
   function openPosition(key) {
-    const p = C.portfolio(db);
+    const p = current || C.portfolio(db);
     const r = p.positions.find(x => [x.bucket, x.ticker, x.currency].join('|') === key);
     if (!r) return;
     const trades = db.trades.filter(t => t.ticker === r.ticker && t.bucket === r.bucket).sort((a, b) => C.time(b.date) - C.time(a.date));
@@ -191,57 +229,77 @@
       ${row({ title: '未實現', cls: 'total', end: n(signed(r.unrealized), tone(r.unrealized)), end2: n(pct(r.unrealizedPct), tone(r.unrealized)) })}
       ${r.currency === 'USD' ? row({ title: '股價變動', cls: 'indent', end: n(signed(r.priceEffect), tone(r.priceEffect)) }) + row({ title: '匯率變動', cls: 'indent', end: n(signed(r.fxEffect), tone(r.fxEffect)) }) : ''}
     </ul>
-    <h3 class="small muted" style="margin:14px 0 0">交易紀錄</h3>
-    <ul class="rows" style="padding:0">${trades.map(t => row({ title: `${sideName(t.side)} ${qty(t.qty)} 股 @ ${money(t.price, 2)}`, sub: dayTime(t.date), end: n(money(C.tradeTwd(t))) })).join('')}</ul>`;
+    <h3 class="small muted" style="margin:14px 0 0">交易紀錄（點一筆可以修改）</h3>
+    <ul class="rows flush">${trades.map(t => row({ title: `${sideName(t.side)} ${qty(t.qty)} 股 @ ${money(t.price, 2)}`, sub: dayTime(t.date), end: n(money(C.tradeTwd(t))), cls: 'clickable', attrs: `data-act="trade" data-id="${esc(t.id)}"` })).join('')}</ul>`;
     openSheet({ title: `${r.ticker} ${r.name || ''}`, body, submitLabel: '' });
   }
 
   /* ----- trades ----- */
+  // The search box is created once and never rebuilt: replacing it while someone is
+  // typing would break Chinese input methods in the middle of a character.
   function renderTrades(p) {
+    if (!$('tradeList')) {
+      $('view-trades').innerHTML = `<div id="tradePending"></div>
+        <div class="toolbar"><input class="search" id="tradeSearch" type="search" placeholder="搜尋代號或名稱" aria-label="搜尋交易" autocomplete="off"><button class="btn btn-primary" data-act="addTrade">${ICON.plus.replace('<svg', '<svg width="18" height="18"')}記一筆</button></div>
+        <div id="tradeFilter"></div>
+        <div id="tradeList"></div>`;
+      const search = $('tradeSearch');
+      search.value = ui.tradeQuery;
+      search.oninput = () => { ui.tradeQuery = search.value; ui.tradeLimit = PAGE; renderTradeList(current || C.portfolio(db)); };
+    }
+    renderPending(p);
+    renderTradeList(p);
+  }
+
+  function renderPending(p) {
     const pending = p.bank.pending;
-    const pendingHtml = pending.length ? section('待交割', `<ul class="rows">${pending.map(x => row({
-      lead: `<input type="checkbox" class="settle-pick" value="${esc(x.id)}" aria-label="選取 ${esc(x.ticker)}" style="width:20px;height:20px">`,
+    const ids = new Set(pending.map(x => x.id));
+    for (const id of ui.picks) if (!ids.has(id)) ui.picks.delete(id);
+    $('tradePending').innerHTML = pending.length ? section('待交割', `<ul class="rows">${pending.map(x => row({
+      lead: `<input type="checkbox" class="settle-pick" value="${esc(x.id)}" aria-label="選取 ${esc(x.ticker)}"${ui.picks.has(x.id) ? ' checked' : ''}>`,
       title: `${esc(x.ticker)} ${sideName(x.side)} ${qty(x.trade.qty)} 股`,
-      sub: `${dayTime(x.date)} · ${x.trade.currency === 'USD' ? '暫估匯率 ' + money(x.trade.fx, 3) : '台股'}`,
+      sub: `${listTime(x.date)} · ${x.trade.currency === 'USD' ? '暫估匯率 ' + money(x.trade.fx, 3) : '台股'}`,
       end: n(signed(x.amount), tone(x.amount))
-    })).join('')}</ul><div style="padding:0 16px 14px" class="btn-row"><button class="btn btn-primary" data-act="settle" id="settleButton" disabled>核銷選取項目</button></div>`, {
+    })).join('')}</ul><div class="btn-row pad"><button class="btn btn-primary" data-act="settle" id="settleButton"></button></div>`, {
       note: '銀行扣款或入帳後，勾選同一天交割的交易，輸入一次實際金額即可'
     }) : '';
+    if (!pending.length) return;
+    const label = () => {
+      $('settleButton').disabled = !ui.picks.size;
+      $('settleButton').textContent = ui.picks.size ? `核銷選取的 ${ui.picks.size} 筆` : '核銷選取項目';
+    };
+    label();
+    document.querySelectorAll('.settle-pick').forEach(cb => { cb.onchange = () => { ui.picks[cb.checked ? 'add' : 'delete'](cb.value); label(); }; });
+  }
 
+  function renderTradeList(p) {
     const filters = [['all', '全部'], ['long', '長期'], ['swing', '波段']];
-    const q = ui.tradeQuery.trim().toUpperCase();
+    $('tradeFilter').innerHTML = `<div class="segmented" role="group" aria-label="篩選帳戶">${filters.map(([k, l]) => `<button data-tfilter="${k}" aria-pressed="${ui.tradeFilter === k}">${l}</button>`).join('')}</div>`;
+    // Half-typed Zhuyin symbols are not part of any name yet.
+    const q = ui.tradeQuery.replace(/[\u3105-\u312f\u02ca\u02c7\u02cb\u02d9]/g, '').trim().toUpperCase();
     const realizedById = new Map(p.realized.map(r => [r.id, r.pnlTwd]));
     const list = db.trades
       .filter(t => (ui.tradeFilter === 'all' || t.bucket === ui.tradeFilter) && (!q || t.ticker.includes(q) || t.name.toUpperCase().includes(q)))
       .sort((a, b) => C.time(b.date) - C.time(a.date));
-    const listHtml = list.length ? `<ul class="rows">${list.slice(0, 300).map(t => {
+    const listHtml = list.length ? `<ul class="rows">${list.slice(0, ui.tradeLimit).map(t => {
       const pnl = realizedById.get(t.id);
       return row({
         lead: `<i class="dot" style="background:${COLORS[t.bucket]}"></i>`,
-        title: `${esc(t.ticker)} <span class="tag">${sideName(t.side)}</span>${t._invalid ? `<span class="tag" style="color:var(--critical)">資料有誤</span>` : ''}${!t.settledAt && t.side !== 'INIT' ? '<span class="tag">待交割</span>' : ''}`,
-        sub: `${dayTime(t.date)} · ${qty(t.qty)} 股 @ ${money(t.price, 2)} ${t.currency}`,
+        title: `${esc(t.ticker)} <span class="tag">${sideName(t.side)}</span>${t._invalid ? `<span class="tag bad">資料有誤</span>` : ''}${!t.settledAt && t.side !== 'INIT' ? '<span class="tag">待交割</span>' : ''}`,
+        sub: `${listTime(t.date)} · ${qty(t.qty)} 股 @ ${money(t.price, 2)} ${t.currency}`,
         end: n(money(C.tradeTwd(t))), end2: ok(pnl) ? n(signed(pnl), tone(pnl)) : '',
         cls: 'clickable', attrs: `data-act="trade" data-id="${esc(t.id)}"`
       });
-    }).join('')}</ul>` : '<div class="empty">沒有符合的交易</div>';
-
-    $('view-trades').innerHTML = pendingHtml + `
-      <div class="toolbar"><input class="search" id="tradeSearch" type="search" placeholder="搜尋代號或名稱" value="${esc(ui.tradeQuery)}" aria-label="搜尋交易"><button class="btn btn-primary" data-act="addTrade">${ICON.plus.replace('<svg', '<svg width="18" height="18"')}記一筆</button></div>
-      <div class="segmented" role="group" aria-label="篩選帳戶">${filters.map(([k, l]) => `<button data-tfilter="${k}" aria-pressed="${ui.tradeFilter === k}">${l}</button>`).join('')}</div>
-      ${section(`交易紀錄（${list.length}）`, listHtml)}`;
-    const search = $('tradeSearch');
-    search.oninput = () => { ui.tradeQuery = search.value; const pos = search.selectionStart; renderTrades(C.portfolio(db)); const s = $('tradeSearch'); s.focus(); s.setSelectionRange(pos, pos); };
-    document.querySelectorAll('.settle-pick').forEach(cb => cb.onchange = () => {
-      const count = document.querySelectorAll('.settle-pick:checked').length;
-      $('settleButton').disabled = !count;
-      $('settleButton').textContent = count ? `核銷選取的 ${count} 筆` : '核銷選取項目';
-    });
+    }).join('')}</ul>${moreButton('moreTrades', ui.tradeLimit, list.length)}` : '<div class="empty">沒有符合的交易</div>';
+    $('tradeList').innerHTML = section(`交易紀錄（${list.length}）`, listHtml, { note: '點一筆可以查看、修改、取消核銷或刪除' });
   }
 
   function openTrade(id) {
     const t = db.trades.find(x => x.id === id);
     if (!t) return;
-    const body = `<ul class="rows" style="padding:0">
+    const plan = (db.plans || []).find(pl => pl.tranches.some(x => x.tradeId === id));
+    const tranche = plan && plan.tranches.find(x => x.tradeId === id);
+    const body = `<ul class="rows flush">
       ${row({ title: '帳戶', end: n(bucketName(t.bucket)) })}
       ${row({ title: '成交時間', end: n(dayTime(t.date)) })}
       ${row({ title: '數量 × 價格', end: n(`${qty(t.qty)} × ${money(t.price, 4)} ${t.currency}`) })}
@@ -249,20 +307,37 @@
       ${t.currency === 'USD' ? row({ title: '匯率', sub: t.fxStatus === 'estimate' ? '暫估，交割後回填' : '實際交割匯率', end: n(money(t.fx, 4)) }) : ''}
       ${row({ title: '台幣金額', end: n(money(C.tradeTwd(t))) })}
       ${row({ title: '交割', end: n(t.settledAt ? dayTime(t.settledAt) : t.side === 'INIT' ? '不需交割' : '待交割') })}
-      ${t._invalid ? row({ title: '資料問題', end: n(esc(t._invalid), 'down') }) : ''}
+      ${ok(t.stop) ? row({ title: '停損價', end: n(money(t.stop, 2)) }) : ''}
+      ${plan ? row({ title: '加碼計畫', sub: esc(plan.name), end: n(tranche.dropPct ? `−${tranche.dropPct}%` : '現在') }) : ''}
+      ${t._invalid ? row({ title: '資料問題', end: n(esc(t._invalid), 'over') }) : ''}
       ${t.note ? row({ title: '備註', sub: esc(t.note) }) : ''}
     </ul>`;
     openSheet({
       title: `${t.ticker} ${sideName(t.side)}`, body, submitLabel: '',
-      extra: `<button type="button" class="btn btn-danger" data-sheet-delete>刪除這筆</button>`,
-      onExtra: () => {
-        if (!confirm('確定刪除這筆交易？刪除前的版本會保留在設定裡的「還原紀錄」。')) return false;
-        const next = C.clone(db); next.trades = next.trades.filter(x => x.id !== id);
-        const issues = C.computePositions(next).issues.filter(i => !C.computePositions(db).issues.includes(i));
-        if (issues.length) { showError('刪除後會造成：' + issues.join('；')); return false; }
-        return commit(next, `刪除 ${t.ticker} 交易`, '交易已刪除');
-      }
+      buttons: [
+        { label: '刪除', cls: 'btn-danger', run: () => deleteTrade(t) },
+        ...(t.settledAt && t.side !== 'INIT' ? [{ label: '取消核銷', run: () => undoSettlement(t) }] : []),
+        { label: '編輯', cls: 'btn-primary', run: () => { openTradeForm(id); return false; } }
+      ]
     });
+  }
+
+  function deleteTrade(t) {
+    const { db: next, reopened } = E.removeTrade(db, t.id);
+    if (!confirm(`確定刪除 ${t.ticker} ${sideName(t.side)} ${qty(t.qty)} 股？${reopened.length ? `「${reopened.join('、')}」裡對應的加碼點會變回還沒買。` : ''}刪除前的版本會保留在設定裡的「還原紀錄」。`)) return false;
+    return commit(next, `刪除 ${t.ticker} 交易`, '交易已刪除');
+  }
+
+  function undoSettlement(t) {
+    const { db: next, ids } = E.unsettle(db, t.id);
+    const batch = ids.map(id => db.trades.find(x => x.id === id));
+    const anchor = C.bankSummary(db).anchor;
+    const inside = anchor && C.time(t.settledAt) <= C.time(anchor.date);
+    const ask = (batch.length > 1 ? `這 ${batch.length} 筆是同一批核銷${t.currency === 'USD' ? '、共用一個匯率' : ''}，會一起變回待交割：\n${batch.map(x => `${x.ticker} ${sideName(x.side)} ${qty(x.qty)} 股`).join('、')}` : '這筆會變回待交割，之後到交易頁重新核銷。')
+      + (inside ? `\n\n注意：上次核對的餘額已經包含這筆錢，重新核銷時銀行日期請維持 ${day(t.settledAt)}，才不會重複計算。` : '');
+    if (!confirm(ask + '\n\n確定取消核銷？')) return false;
+    ui.picks = new Set(ids);
+    return commit(next, `取消核銷 ${ids.length} 筆`, `已取消核銷 ${ids.length} 筆，請到交易頁重新核銷`);
   }
 
   /* ----- performance ----- */
@@ -277,7 +352,7 @@
           ${stat('平均獲利', pct(s.avgWinPct), '獲利交易', 'up')}
           ${stat('平均虧損', ok(s.avgLossPct) ? '−' + s.avgLossPct.toFixed(2) + '%' : '—', '虧損交易', 'down')}
           ${stat('盈虧比 Payoff', ok(s.payoff) ? s.payoff.toFixed(2) : '—', '平均獲利 ÷ 平均虧損')}
-          ${stat('期望值', pct(s.expectancyPct), `每筆約 ${signed(s.expectancyTwd)} 元`, tone(s.expectancyPct))}
+          ${stat('期望值', pct(s.expectancyPct), `每筆約 ${signed(s.expectancyTwd)} 元`, tone(s.expectancyPct, FINE))}
           ${stat('獲利因子', ok(s.profitFactor) ? s.profitFactor.toFixed(2) : '—', '總獲利 ÷ 總虧損', s.profitFactor >= 1 ? 'up' : 'down')}
           ${stat('最大回撤', signed(s.maxDrawdown), `最多 ${s.maxWinStreak} 連勝 · ${s.maxLossStreak} 連敗`, s.maxDrawdown < 0 ? 'down' : '')}
           ${stat('平均持有', ok(s.avgHoldDays) ? s.avgHoldDays.toFixed(1) + ' 天' : '—')}
@@ -296,8 +371,8 @@
           ${stat('成本', money(b.costTwd))}
           ${stat('未實現', signed(b.unrealized), `股價 ${signed(b.priceEffect)} · 匯率 ${signed(b.fxEffect)}`, tone(b.unrealized))}
           ${stat('已實現', signed(b.realizedTwd), '', tone(b.realizedTwd))}
-          ${stat('資金加權報酬', ok(r.period) ? pct(r.period * 100) : '—', ok(r.days) ? `過去 ${Math.round(r.days)} 天` : '', tone(r.period))}
-          ${stat('年化（XIRR）', r.showAnnual ? pct(r.annual * 100) : '累積中', r.showAnnual ? '' : '滿 90 天才顯示，期間太短年化會失真', r.showAnnual ? tone(r.annual) : '')}
+          ${stat('資金加權報酬', ok(r.period) ? pct(r.period * 100) : '—', ok(r.days) ? `過去 ${Math.round(r.days)} 天` : '', tone(r.period * 100, FINE))}
+          ${stat('年化（XIRR）', r.showAnnual ? pct(r.annual * 100) : '累積中', r.showAnnual ? '' : '滿 90 天才顯示，期間太短年化會失真', r.showAnnual ? tone(r.annual * 100, FINE) : '')}
         </div>`, { note: '資金加權報酬會考慮每次加碼的時間與金額，比「損益 ÷ 成本」更能反映分批買進的真實表現' }) +
         section('各檔貢獻', `<ul class="rows">${b.rows.sort((x, y) => (y.unrealized || 0) - (x.unrealized || 0)).map(x => row({
           lead: `<i class="dot" style="background:${COLORS.long}"></i>`, title: esc(x.ticker), sub: `成本 ${money(x.costTwd)} · 市值 ${money(x.mktTwd)}`,
@@ -314,13 +389,14 @@
         </div>`, { note: bn.later.length ? `快照之後又轉入 ${money(bn.laterFunding)} 元，要等下一次快照才能算進損益` : '' }) +
         section('策略紀錄（USDT）', `<div class="stats">
           ${stat('策略數', s.count + ' 個')}
-          ${stat('合計', signed(s.totalUsdt, 2) + ' U', '', tone(s.totalUsdt))}
+          ${stat('合計', signed(s.totalUsdt, 2) + ' U', '', tone(s.totalUsdt, FINE))}
           ${stat('勝率', ok(s.winRate) ? s.winRate.toFixed(1) + '%' : '—')}
           ${stat('獲利因子', ok(s.profitFactor) ? s.profitFactor.toFixed(2) : '—')}
         </div><ul class="rows">${db.binance.strategies.slice().sort((a, b) => C.time(b.close) - C.time(a.close)).map(x => row({
           title: esc(x.name), sub: `${day(x.open)} → ${day(x.close)}${x.mode ? ' · ' + esc(MODE_LABEL[x.mode] || x.mode) : ''}`,
-          end: n(signed(x.pnlUsdt, 2) + ' U', tone(x.pnlUsdt)), end2: ok(x.returnPct) ? n(pct(x.returnPct), tone(x.pnlUsdt)) : ''
-        })).join('')}</ul>`, { action: '<button class="btn btn-small" data-act="strategy">新增策略</button>', note: '策略損益已經包含在幣安總資產裡，這裡只用來檢討策略，不會重複計入' });
+          end: n(signed(x.pnlUsdt, 2) + ' U', tone(x.pnlUsdt, FINE)), end2: ok(x.returnPct) ? n(pct(x.returnPct), tone(x.pnlUsdt, FINE)) : '',
+          cls: 'clickable', attrs: `data-act="strategyEdit" data-id="${esc(x.id)}"`
+        })).join('')}</ul>`, { action: '<button class="btn btn-small" data-act="strategy">新增策略</button>', note: '策略損益已經包含在幣安總資產裡，這裡只用來檢討策略，不會重複計入。點一筆可以修改或刪除' });
     }
     $('view-performance').innerHTML = `<div class="segmented" role="group" aria-label="績效類別">${tabs.map(([k, l]) => `<button data-perf="${k}" aria-pressed="${ui.perf === k}">${l}</button>`).join('')}</div>` + body;
     if (ui.perf === 'swing') {
@@ -364,59 +440,73 @@
         ${b.pending.length ? row({ title: `待交割 ${b.pending.length} 筆`, sub: '暫估金額', end: n(signed(b.pendingTotal), tone(b.pendingTotal)) }) : ''}
         ${row({ title: '交割後預估', end: n(money(b.afterPending)) })}
         ${row({ title: '圈存', sub: '上次核對時', end: n(money(b.anchor.reserved)) })}
-      </ul>` : '<div class="empty">還沒有輸入交割戶餘額</div>';
+      </ul>${snapshotList('bank', '核對紀錄', db.bank.snapshots, s => s.balance)}` : '<div class="empty">還沒有輸入交割戶餘額</div>';
     const bn = p.binance;
     const binanceHtml = `<ul class="rows">
         ${row({ title: '最新總資產', sub: bn.latest ? `${dayTime(bn.latest.date)}（${ago(bn.latest.date)}）` : '尚未設定', end: n(money(bn.latest ? bn.latest.totalTwd : NaN)) })}
         ${bn.later.length ? row({ title: '快照後轉入', cls: 'indent', end: n(signed(bn.laterFunding), tone(bn.laterFunding)) }) : ''}
         ${row({ title: '目前估值', cls: 'total', end: n(money(bn.value)) })}
         ${Object.entries(bn.bySource).map(([k, v]) => row({ title: `投入：${C.SOURCE_LABEL[k] || k}`, cls: 'indent', end: n(money(v)) })).join('')}
+        ${bn.withdrawn ? row({ title: '已經提領回來', cls: 'indent', end: n(money(-bn.withdrawn)) }) : ''}
         ${row({ title: '損益', end: n(signed(bn.pnl), tone(bn.pnl)) })}
-      </ul>`;
+      </ul>${snapshotList('binance', '總資產紀錄', db.binance.snapshots, s => s.totalTwd)}`;
     const capHtml = `<ul class="rows">${['long', 'swing'].map(k => {
       const x = p.byBucket[k];
       return row({ lead: `<i class="dot" style="background:${COLORS[k]}"></i>`, title: bucketName(k) + '本金', sub: `持倉成本 ${money(x.costTwd)} · 已實現 ${signed(x.realizedTwd)}`, end: n(money(x.capital)), end2: n('可動用 ' + money(x.available), x.available < 0 ? 'down' : '') });
     }).join('')}
-      ${db.reserve.loanPayment || db.reserve.emergency ? row({ title: '保留資金（不投入）', sub: `信貸扣款 ${money(db.reserve.loanPayment)} · 緊急預備金 ${money(db.reserve.emergency)}`, end: n(money(db.reserve.loanPayment + db.reserve.emergency)) }) : ''}
-      ${db.sources.loan || db.sources.self || db.sources.family ? row({ title: '資金來源', sub: `${db.sources.asOf ? day(db.sources.asOf) + ' · ' : ''}信貸 ${money(db.sources.loan)} · 自有 ${money(db.sources.self)} · 家人 ${money(db.sources.family)}` }) : ''}
+      ${row({ title: '保留資金（不投入）', sub: `信貸扣款 ${money(db.reserve.loanPayment)} · 緊急預備金 ${money(db.reserve.emergency)}`, end: n(money(db.reserve.loanPayment + db.reserve.emergency)), cls: 'clickable', attrs: 'data-act="reserve"' })}
+      ${row({ title: '資金來源', sub: `${db.sources.asOf ? day(db.sources.asOf) + ' · ' : ''}信貸 ${money(db.sources.loan)} · 自有 ${money(db.sources.self)} · 家人 ${money(db.sources.family)}`, cls: 'clickable', attrs: 'data-act="reserve"' })}
     </ul>`;
     const events = db.cashEvents.slice().sort((a, b2) => C.time(b2.date) - C.time(a.date));
-    const evHtml = events.length ? `<ul class="rows">${events.map(e => row({
-      title: `${C.EVENT_LABEL[e.type] || '未知'}${e.bucket ? `<span class="tag">${bucketName(e.bucket)}</span>` : ''}${e.source ? `<span class="tag">${C.SOURCE_LABEL[e.source]}</span>` : ''}${e.estimated ? '<span class="tag">估算</span>' : ''}`,
+    const evHtml = events.length ? `<ul class="rows">${events.slice(0, ui.eventLimit).map(e => row({
+      title: `${C.EVENT_LABEL[e.type] || '未知'}${e._invalid ? '<span class="tag bad">資料有誤</span>' : ''}${e.bucket ? `<span class="tag">${bucketName(e.bucket)}</span>` : ''}${e.source ? `<span class="tag">${C.SOURCE_LABEL[e.source]}</span>` : ''}${e.estimated ? '<span class="tag">估算</span>' : ''}`,
       sub: `${day(e.date)}${e.note ? ' · ' + esc(e.note) : ''}`, end: n(money(e.amountTwd)), cls: 'clickable', attrs: `data-act="event" data-id="${esc(e.id)}"`
-    })).join('')}</ul>` : '<div class="empty">還沒有資金紀錄</div>';
+    })).join('')}</ul>${moreButton('moreEvents', ui.eventLimit, events.length)}` : '<div class="empty">還沒有資金紀錄</div>';
 
     $('view-funds').innerHTML = planCards(p) +
       `<div class="two-col">` +
       section('交割戶', bankHtml, { action: '<button class="btn btn-small btn-primary" data-act="bank">核對餘額</button>', note: '餘額 = 上次核對 ＋ 之後的交割與轉帳；核對時有差額會直接告訴你差多少' }) +
       section('幣安', binanceHtml, { action: '<button class="btn btn-small btn-primary" data-act="binance">更新總資產</button>', note: '損益 = 最新總資產 − 快照當時以前的淨投入' }) +
       `</div>` +
-      section('配置本金', capHtml, { action: '<button class="btn btn-small" data-act="cashEvent">記錄資金</button>', note: '可動用 = 本金 − 持倉成本 ＋ 已實現；轉入幣安的錢從波段本金扣除' }) +
+      section('配置本金', capHtml, { action: '<button class="btn btn-small" data-act="cashEvent">記錄資金</button>', note: '可動用 = 本金 − 持倉成本 ＋ 已實現；轉入幣安的錢從波段本金扣除。點保留資金或資金來源可以修改' }) +
       loanSection(p) +
-      section('資金紀錄', evHtml);
+      section(`資金紀錄（${events.length}）`, evHtml, { note: '點一筆可以查看、修改或刪除' });
+  }
+
+  function snapshotList(account, title, snapshots, amount) {
+    if (!snapshots.length) return '';
+    const rows = [...snapshots].sort((a, b) => C.time(b.date) - C.time(a.date)).map((s, i) => row({
+      title: `${dayTime(s.date)}${i ? '' : '<span class="tag">目前使用</span>'}`, sub: esc(s.note), end: n(money(amount(s))),
+      cls: 'clickable', attrs: `data-act="${account}Edit" data-id="${esc(s.id)}"`
+    })).join('');
+    return disclosure(account + '-snapshots', `${title}（${snapshots.length}）`, `<ul class="rows">${rows}</ul>`);
   }
 
   function planCards(p) {
     const list = C.planStatus(db, p);
     if (!list.length) return section('加碼計畫', '<div class="empty">事先寫好「跌多少、買什麼、買多少」，到了加碼點會提醒你</div>', { action: '<button class="btn btn-small btn-primary" data-act="plan">建立計畫</button>' });
-    return list.map((pl, idx) => {
+    const card = (pl, note) => {
       const head = row({
         title: `${esc(pl.refTicker)} ${money(pl.price, 2)}`,
         sub: (pl.high ? `近期高點 ${money(pl.high, 2)}${pl.highAt ? '（' + day(pl.highAt) + '）' : ''} · 高點會隨報價自動更新` : '還沒有高點，請到編輯填入')
           + (pl.deadline ? `<br>截止日 ${esc(pl.deadline.replace(/-/g, '/'))}${pl.remaining > 0 ? (pl.expired ? ` · 已過，沒跌到的每 ${pl.everyMonths} 個月買一批` : ` · 還有 ${pl.daysLeft} 天`) : ''}` : '<br>沒有截止日：一直沒跌到就一直不買'),
-        end: n(ok(pl.drawdown) ? pl.drawdown.toFixed(1) + '%' : '—', tone(pl.drawdown)), end2: n('距高點')
+        end: n(pct(pl.drawdown, 1), tone(pl.drawdown, FINE)), end2: n('距高點')
       });
       const tr = pl.tranches.map(t => row({
         lead: `<span class="tag" style="min-width:46px;text-align:center">${t.dropPct ? '−' + t.dropPct + '%' : '現在'}</span>`,
         title: `${esc(t.ticker)} ${money(t.amountTwd)}`,
-        sub: t.done ? `已執行 ${day(t.doneAt)}` : t.reachedBy === 'time' ? `沒跌到觸發價 ${money(t.triggerPrice, 2)}，${esc(t.dueDate.slice(5).replace('-', '/'))} 起照計畫買` : `觸發價 ≤ ${money(t.triggerPrice, 2)}${!t.reached && ok(t.gapPct) ? ` · 還要再跌 ${Math.abs(t.gapPct).toFixed(1)}%` : ''}${!t.reached && t.dueDate ? ` · 沒跌到的話 ${esc(t.dueDate.slice(5).replace('-', '/'))} 起照買` : ''}${t.breaches && t.breaches.length ? ` · 會超過「${esc(t.breaches.join('、'))}」上限` : ''}`,
+        sub: t.done ? `已執行 ${day(t.doneAt)}` : t.reachedBy === 'time' ? `沒跌到觸發價 ${money(t.triggerPrice, 2)}，${esc(t.dueDate.slice(5).replace('-', '/'))} 起照計畫買` : `觸發價 ≤ ${money(t.triggerPrice, 2)}${!t.reached && ok(t.gapPct) ? ` · 還要再跌 ${t.gapPct.toFixed(1)}%` : ''}${!t.reached && t.dueDate ? ` · 沒跌到的話 ${esc(t.dueDate.slice(5).replace('-', '/'))} 起照買` : ''}${t.breaches && t.breaches.length ? ` · 會超過「${esc(t.breaches.join('、'))}」上限` : ''}`,
         end: t.done ? `<button class="btn btn-small" data-act="planUndo" data-plan="${esc(pl.id)}" data-tranche="${esc(t.id)}">取消</button>`
           : t.reached ? `<button class="btn btn-small btn-primary" data-act="planDone" data-plan="${esc(pl.id)}" data-tranche="${esc(t.id)}">已買進</button>` : n('未到', 'muted')
       })).join('');
       const lim = pl.limits.map(l => row({ title: `上限：${esc(l.name || l.tickers.join('、'))}`, sub: `${esc(l.tickers.join('、'))} · 不超過投資池 ${l.maxPct}%`, end: n(ok(l.pct) ? l.pct.toFixed(1) + '%' : '—', l.over ? 'over' : ''), end2: l.over ? n('超過上限', 'over small') : '' })).join('');
       const foot = row({ title: '尚未執行的計畫金額', sub: ok(pl.cash) ? `交割戶交割後預估 ${money(pl.cash)}` : '', end: n(money(pl.remaining), ok(pl.cash) && pl.remaining > pl.cash ? 'over' : ''), cls: 'total' });
-      return section(esc(pl.name), `<ul class="rows">${head}${tr}${lim}${foot}</ul>`, { action: `<button class="btn btn-small" data-act="plan" data-plan="${esc(pl.id)}">編輯</button>`, note: idx ? '' : '到了加碼點會在總覽提醒；買進後記得記一筆交易，再回來按「已買進」' });
-    }).join('') + `<div class="btn-row" style="margin:-4px 0 14px"><button class="btn" data-act="planNew">${ICON.plus.replace('<svg', '<svg width="18" height="18"')}新增另一個計畫</button></div>`;
+      return section(esc(pl.name), `<ul class="rows">${head}${tr}${lim}${foot}</ul>`, { action: `<button class="btn btn-small" data-act="plan" data-plan="${esc(pl.id)}">編輯</button>`, note });
+    };
+    const active = list.filter(pl => pl.remaining > 0), finished = list.filter(pl => !(pl.remaining > 0));
+    return active.map((pl, i) => card(pl, i ? '' : '到了加碼點會在總覽提醒；按「已買進」可以順便記一筆交易')).join('') +
+      (finished.length ? disclosure('plans-done', `已經買完的計畫（${finished.length}）`, finished.map(pl => card(pl, '')).join('')) : '') +
+      `<div class="btn-row" style="margin:-4px 0 14px"><button class="btn" data-act="planNew">${ICON.plus.replace('<svg', '<svg width="18" height="18"')}新增另一個計畫</button></div>`;
   }
 
   function openPlan(id, blank = false) {
@@ -448,37 +538,49 @@
         <p class="section-note full" style="padding:0;margin-top:6px">集中度上限（佔整個投資池的比例，超過會提醒）</p>
         ${limRows}
       </div>`,
-      extra: existing ? '<button type="button" class="btn btn-danger" data-sheet-delete>刪除計畫</button>' : '',
-      onExtra: () => {
+      buttons: existing ? [{ label: '刪除計畫', cls: 'btn-danger', run: () => {
         if (!confirm('確定刪除這個加碼計畫？')) return false;
         const next = C.clone(db); next.plans = next.plans.filter(x => x.id !== id);
         return commit(next, '刪除加碼計畫', '計畫已刪除');
-      },
+      } }] : [],
       onSubmit: form => {
-        const tranches = T.map((t, i) => ({ id: t.id, dropPct: numVal(form, 'd' + i), ticker: val(form, 't' + i), amountTwd: numVal(form, 'a' + i), doneAt: t.doneAt || '' }))
+        const tranches = T.map((t, i) => ({ id: t.id, dropPct: numVal(form, 'd' + i), ticker: val(form, 't' + i), amountTwd: numVal(form, 'a' + i), doneAt: t.doneAt || '', tradeId: t.tradeId || '' }))
           .filter(t => t.ticker && t.amountTwd > 0).map(t => ({ ...t, dropPct: ok(t.dropPct) ? t.dropPct : 0 }));
-        if (!tranches.length) throw Error('至少要有一個加碼點（標的和金額）');
-        if (tranches.some(t => t.dropPct < 0 || t.dropPct >= 100)) throw Error('跌幅請填 0 到 99');
+        const badDrop = T.findIndex((_, i) => { const d = numVal(form, 'd' + i); return ok(d) && (d < 0 || d >= 100); });
+        if (badDrop >= 0) throw E.problem('跌幅請填 0 到 99', 'd' + badDrop);
+        const half = T.findIndex((_, i) => Boolean(val(form, 't' + i)) !== numVal(form, 'a' + i) > 0);
+        if (half >= 0) throw E.problem(`第 ${half + 1} 個加碼點只填了一半，標的和金額都要填，不要的話兩個都清空`, (val(form, 't' + half) ? 'a' : 't') + half);
+        if (!tranches.length) throw E.problem('至少要有一個加碼點（標的和金額）', 't0');
         const limits = Lm.map((l, i) => ({ id: l.id, name: val(form, 'ln' + i), tickers: val(form, 'lt' + i), maxPct: numVal(form, 'lp' + i) }));
         const high = numVal(form, 'high');
-        if (!(high > 0)) throw Error('請填近期最高價，才能計算跌幅');
+        if (!(high > 0)) throw E.problem('請填近期最高價，才能計算跌幅', 'high');
         const plan = C.normalizePlan({ id: existing ? existing.id : undefined, name: val(form, 'pname'), refTicker: val(form, 'ref'), high, highAt: existing && existing.high === high ? existing.highAt : C.nowIso(), tranches, limits, deadline: val(form, 'deadline'), everyMonths: numVal(form, 'every'), createdAt: existing ? existing.createdAt : undefined });
-        if (!plan) throw Error('請填判斷跌幅的代號');
+        if (!plan) throw E.problem('請填判斷跌幅的代號', 'ref');
         let next = C.clone(db);
         next.plans = existing ? next.plans.map(x => (x.id === existing.id ? plan : x)) : [...(next.plans || []), plan];
         next = C.updatePlanHighs(next);
-        if (commit(next, existing ? '編輯加碼計畫' : '建立加碼計畫', '加碼計畫已儲存')) { refreshQuotes(false); return true; }
-        return false;
+        if (!commit(next, existing ? '編輯加碼計畫' : '建立加碼計畫', '加碼計畫已儲存')) return false;
+        refreshQuotes('new');
+        return true;
       }
     });
   }
 
   function markTranche(planId, trancheId, done) {
     const next = C.clone(db);
-    const pl = next.plans.find(x => x.id === planId); if (!pl) return;
-    const t = pl.tranches.find(x => x.id === trancheId); if (!t) return;
-    t.doneAt = done ? C.nowIso() : '';
-    commit(next, done ? `加碼執行 ${t.ticker}` : `取消加碼 ${t.ticker}`, done ? '已標記，記得到交易頁記一筆買進' : '已取消標記');
+    const pl = next.plans.find(x => x.id === planId); if (!pl) return true;
+    const t = pl.tranches.find(x => x.id === trancheId); if (!t) return true;
+    t.doneAt = done ? C.nowIso() : ''; t.tradeId = '';
+    return commit(next, done ? `加碼執行 ${t.ticker}` : `取消加碼 ${t.ticker}`, done ? '已標成買進' : '已取消標記');
+  }
+
+  // "已買進" opens the trade form with this tranche filled in, so the purchase and
+  // the plan are recorded in one go. Marking alone is still possible.
+  function buyTranche(planId, trancheId) {
+    const pl = (db.plans || []).find(x => x.id === planId);
+    const t = pl && pl.tranches.find(x => x.id === trancheId);
+    if (!t) return;
+    openTradeForm('', { ticker: t.ticker, tranche: planId + '|' + trancheId, onlyMark: () => markTranche(planId, trancheId, true) });
   }
 
   function openEvent(id) {
@@ -486,21 +588,20 @@
     if (!e) return;
     openSheet({
       title: C.EVENT_LABEL[e.type] || '資金紀錄',
-      body: `<ul class="rows" style="padding:0">
+      body: `<ul class="rows flush">
         ${row({ title: '日期', end: n(dayTime(e.date)) })}
         ${row({ title: '金額', end: n(money(e.amountTwd)) })}
         ${e.bucket ? row({ title: '影響本金', end: n(bucketName(e.bucket)) }) : ''}
         ${e.source ? row({ title: '資金來源', end: n(C.SOURCE_LABEL[e.source]) }) : ''}
         ${row({ title: '經過交割戶', end: n(e.viaBank ? '是' : '否') })}
+        ${e._invalid ? row({ title: '資料問題', end: n(esc(e._invalid), 'over') }) : ''}
         ${e.note ? row({ title: '備註', sub: esc(e.note) }) : ''}
       </ul>`,
       submitLabel: '',
-      extra: '<button type="button" class="btn btn-danger" data-sheet-delete>刪除這筆</button>',
-      onExtra: () => {
-        if (!confirm('確定刪除這筆資金紀錄？')) return false;
-        const next = C.clone(db); next.cashEvents = next.cashEvents.filter(x => x.id !== id);
-        return commit(next, '刪除資金紀錄', '資金紀錄已刪除');
-      }
+      buttons: [
+        { label: '刪除', cls: 'btn-danger', run: () => (confirm('確定刪除這筆資金紀錄？') ? commit(E.removeEvent(db, id), '刪除資金紀錄', '資金紀錄已刪除') : false) },
+        { label: '編輯', cls: 'btn-primary', run: () => { openCashEvent(id); return false; } }
+      ]
     });
   }
 
@@ -544,28 +645,46 @@
   }
 
   /* ---------- sheet (dialog) ---------- */
-  function openSheet({ title, body, submitLabel = '儲存', onSubmit, extra = '', onExtra, onInput }) {
+  // buttons: [{ label, cls, run }] sit left of the submit button; `run` returning
+  // false keeps the sheet open. An error thrown with a `field` points at that input.
+  function openSheet({ title, body, submitLabel = '儲存', onSubmit, buttons = [], onInput }) {
     const sheet = $('sheet');
     sheet.innerHTML = `<form method="dialog" novalidate>
-      <div class="sheet-head"><h2 id="sheetTitle">${esc(title)}</h2><button type="button" class="icon-btn" data-sheet-close aria-label="關閉">${ICON.close}</button></div>
-      <div class="sheet-body">${body}<p class="form-error" id="sheetError" hidden></p></div>
-      ${submitLabel || extra ? `<div class="sheet-foot">${extra}<span style="flex:1"></span>${submitLabel ? `<button type="submit" class="btn btn-primary">${esc(submitLabel)}</button>` : ''}</div>` : ''}
+      <div class="sheet-head"><h2 id="sheetTitle" tabindex="-1" autofocus>${esc(title)}</h2><button type="button" class="icon-btn" data-sheet-close aria-label="關閉">${ICON.close}</button></div>
+      <div class="sheet-body">${body}</div>
+      <div class="sheet-foot"${submitLabel || buttons.length ? '' : ' hidden'}>
+        <p class="form-error" id="sheetError" role="alert" hidden></p>
+        <div class="sheet-actions">${buttons.map((b, i) => `<button type="button" class="btn ${b.cls || ''}" data-sheet-btn="${i}">${esc(b.label)}</button>`).join('')}${submitLabel ? `<button type="submit" class="btn btn-primary">${esc(submitLabel)}</button>` : ''}</div>
+      </div>
     </form>`;
     const form = sheet.querySelector('form');
-    sheet.querySelector('[data-sheet-close]').onclick = () => sheet.close();
-    const err = $('sheetError');
-    const fail = m => { err.hidden = false; err.textContent = m; };
-    form.onsubmit = ev => {
-      ev.preventDefault();
-      if (!onSubmit) { sheet.close(); return; }
-      err.hidden = true;
-      try { if (onSubmit(form, fail) !== false) sheet.close(); } catch (e) { fail(e.message); }
+    const guard = action => {
+      showSheetError('');
+      form.querySelectorAll('[aria-invalid]').forEach(x => x.removeAttribute('aria-invalid'));
+      try { if (action() !== false) sheet.close(); }
+      catch (e) {
+        showSheetError(e.message);
+        const input = e.field && form.elements[e.field];
+        if (input) { input.setAttribute('aria-invalid', 'true'); input.focus({ preventScroll: true }); input.scrollIntoView({ block: 'center' }); }
+      }
     };
-    const del = sheet.querySelector('[data-sheet-delete]');
-    if (del && onExtra) del.onclick = () => { if (onExtra() !== false) sheet.close(); };
-    if (onInput) { form.oninput = () => onInput(form); onInput(form); }
-    sheet.showModal();
+    sheet.querySelector('[data-sheet-close]').onclick = () => sheet.close();
+    form.onsubmit = ev => { ev.preventDefault(); guard(() => (onSubmit ? onSubmit(form) : true)); };
+    form.querySelectorAll('[data-sheet-btn]').forEach(b => { b.onclick = () => guard(buttons[Number(b.dataset.sheetBtn)].run); });
+    form.oninput = ev => { ev.target.removeAttribute('aria-invalid'); if (onInput) onInput(form, ev.target.name); };
+    if (onInput) onInput(form);
+    // A detail sheet can turn into its edit form in place.
+    if (sheet.open) $('sheetTitle').focus({ preventScroll: true }); else sheet.showModal();
+    sheet.scrollTop = 0;   // otherwise it stays where the previous sheet was scrolled to
     return form;
+  }
+  // The message sits in the sticky footer, so it is visible however long the form is.
+  function showSheetError(message) {
+    const err = $('sheetError');
+    if (!err) return false;
+    err.textContent = message; err.hidden = !message;
+    if (message) err.closest('.sheet-foot').hidden = false;
+    return true;
   }
 
   const field = (name, label, { type = 'number', value = '', attrs = '', hint = '', full = false } = {}) =>
@@ -575,77 +694,137 @@
   const val = (form, name) => (form.elements[name] ? form.elements[name].value.trim() : '');
   const numVal = (form, name) => C.num(val(form, name));
   const checked = (form, name) => Boolean(form.elements[name] && form.elements[name].checked);
+  const blank = v => (ok(v) ? v : '');
+  // Date inputs only carry minutes. An untouched field returns the stored time with
+  // its seconds, so editing a note never changes the order of trades.
+  const minute = iso => (iso ? iso.slice(0, 16) : '');
+  const timeVal = (form, name, stored = '') => { const v = val(form, name); return stored && v === minute(stored) ? stored : v; };
 
   /* ---------- forms ---------- */
-  function openAddTrade() {
+  // What a ticker most likely is: its latest trade, a plan that mentions it, or its
+  // shape (Taiwanese codes start with a digit, US tickers never do).
+  function guess(ticker) {
+    const known = db.trades.filter(t => t.ticker === ticker).sort((a, b) => C.time(b.date) - C.time(a.date))[0];
+    if (known) return { bucket: known.bucket, currency: known.currency, name: known.name };
+    const planned = (db.plans || []).some(pl => pl.tranches.some(t => t.ticker === ticker));
+    return { bucket: planned ? 'long' : '', currency: /^\d/.test(ticker) ? 'TWD' : 'USD', name: '' };
+  }
+
+  // One form for adding and editing. preset: { ticker, tranche, onlyMark } when it is
+  // opened from a plan.
+  function openTradeForm(id = '', preset = {}) {
     if (store.mode !== 'normal') return;
+    const old = id ? db.trades.find(t => t.id === id) : null;
+    if (id && !old) return;
     const fx = C.fxRate(db);
+    const from = preset.ticker ? guess(preset.ticker) : {};
+    const v = old || { ticker: preset.ticker || '', side: 'BUY', bucket: from.bucket || 'swing', currency: from.currency || 'USD', name: from.name || '', fee: 0, tax: 0, fx, note: '' };
+    const wasSettled = Boolean(old && old.settledAt);
+    const plans = C.planStatus(db, current || C.portfolio(db));
+    const optionOf = c => c.planId + '|' + c.trancheId;
+    // A settled rate has many decimals: show four, keep all of them unless it is changed.
+    const shownFx = ok(v.fx) ? String(C.round(v.fx, 4)) : '';
+    const fxVal = form => (val(form, 'fx') === shownFx ? C.num(v.fx) : numVal(form, 'fx'));
+    const chosen = new Set();      // fields the owner filled in by hand
     openSheet({
-      title: '記一筆交易', submitLabel: '新增交易',
+      title: old ? `編輯 ${old.ticker} ${sideName(old.side)}` : '記一筆交易', submitLabel: old ? '儲存修改' : '新增交易',
       body: `<div class="form-grid">
-        ${field('ticker', '代號', { type: 'text', attrs: 'required autocapitalize="characters" autocomplete="off" style="text-transform:uppercase" placeholder="例如 AVGO 或 2330"' })}
-        ${select('side', '買賣', [['BUY', '買進'], ['SELL', '賣出'], ['INIT', '期初持倉']], 'BUY')}
-        ${select('bucket', '帳戶', [['swing', '波段'], ['long', '長期']], 'swing')}
-        ${select('currency', '幣別', [['USD', '美元（美股）'], ['TWD', '台幣（台股）']], 'USD')}
-        ${field('qty', '股數', { attrs: 'required min="0"' })}
-        ${field('price', '成交價', { attrs: 'required min="0"' })}
-        ${field('fee', '手續費', { value: 0, attrs: 'min="0"' })}
-        ${field('tax', '交易稅', { value: 0, attrs: 'min="0"' })}
-        ${field('date', '成交時間', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
-        ${field('fx', '參考匯率', { value: ok(fx) ? fx : '', hint: '先用參考值，交割後再回填實際匯率' })}
-        ${field('stop', '停損價（選填）', { hint: '填了才能計算 R 倍數' })}
-        ${field('name', '名稱（選填）', { type: 'text' })}
-        <label class="check"><input type="checkbox" name="settled"> 銀行已經扣款／入帳（而且匯率是實際交割匯率）</label>
+        ${field('ticker', '代號', { type: 'text', value: v.ticker, attrs: 'required autocapitalize="characters" autocomplete="off" style="text-transform:uppercase" placeholder="AVGO 或 2330"' })}
+        ${select('side', '買賣', [['BUY', '買進'], ['SELL', '賣出'], ['INIT', '期初持倉']], v.side)}
+        ${select('bucket', '帳戶', [['swing', '波段'], ['long', '長期']], v.bucket)}
+        ${select('currency', '幣別', [['USD', '美元（美股）'], ['TWD', '台幣（台股）']], v.currency)}
+        ${field('qty', '股數', { value: blank(v.qty), attrs: 'required min="0"' })}
+        ${field('price', '成交價', { value: blank(v.price), attrs: 'required min="0"' })}
+        ${field('fee', '手續費', { value: blank(v.fee), attrs: 'min="0"' })}
+        ${field('tax', '交易稅', { value: blank(v.tax), attrs: 'min="0"' })}
+        ${field('date', '成交時間', { type: 'datetime-local', full: true, value: old ? minute(old.date) : localInput(), attrs: 'required' })}
+        <div class="field full" id="trancheField" hidden><label for="f-tranche">屬於哪個加碼計畫</label><select id="f-tranche" name="tranche"></select><span class="hint">選了之後，那一批會自動標成已買進</span></div>
+        ${field('fx', wasSettled ? '交割匯率' : '參考匯率', { value: shownFx, hint: wasSettled ? '這筆已經核銷過的匯率' : '先用參考值，核銷時會換成實際匯率' })}
+        ${field('stop', '停損價（選填）', { value: blank(v.stop), hint: '填了才能計算 R 倍數' })}
+        ${field('name', '名稱（選填）', { type: 'text', value: v.name, full: true })}
+        ${field('note', '備註（選填）', { type: 'text', value: v.note, full: true })}
+        ${old ? '' : '<label class="check"><input type="checkbox" name="settled"> 銀行已經扣款／入帳，而且上面填的是實際交割匯率</label>'}
+        ${field('settledAt', '銀行扣款／入帳時間', { type: 'datetime-local', full: true, value: wasSettled ? minute(old.settledAt) : localInput() })}
         <div class="preview" id="tradePreview"></div>
       </div>`,
-      onInput: form => {
+      buttons: preset.onlyMark ? [{ label: '只標記，不記交易', run: preset.onlyMark }] : [],
+      onInput: (form, changed) => {
+        const el = form.elements;
         const ticker = val(form, 'ticker').toUpperCase();
-        const known = db.trades.find(t => t.ticker === ticker);
-        if (known && document.activeElement === form.elements.ticker) { form.elements.bucket.value = known.bucket; form.elements.currency.value = known.currency; if (known.name && !val(form, 'name')) form.elements.name.value = known.name; }
-        const twdCur = val(form, 'currency') === 'TWD';
-        form.elements.fx.disabled = twdCur;
+        if (changed) chosen.add(changed);
+        if (!old && ticker && changed === 'ticker') {
+          const g = guess(ticker);
+          if (!chosen.has('bucket')) el.bucket.value = g.bucket || 'swing';
+          if (!chosen.has('currency')) el.currency.value = g.currency;
+          if (!chosen.has('name')) el.name.value = g.name;
+        }
         const side = val(form, 'side');
-        form.elements.settled.disabled = side === 'INIT';
+        const twdCur = val(form, 'currency') === 'TWD';
+        el.fx.disabled = twdCur;
+        if (!twdCur && ok(fx) && numVal(form, 'fx') === 1) el.fx.value = String(C.round(fx, 4));   // just switched from TWD
+
+        const choices = side === 'BUY' ? E.trancheChoices(plans, ticker, id) : [];
+        const key = choices.map(optionOf).join();
+        if (el.tranche.dataset.key !== key) {
+          el.tranche.dataset.key = key;
+          el.tranche.innerHTML = `<option value="">不屬於計畫</option>` + choices.map(c => `<option value="${esc(optionOf(c))}">${c.dropPct ? '−' + c.dropPct + '%' : '現在'} · ${money(c.amountTwd)} 元${c.ready ? ' · 已到' : ''} · ${esc(c.planName)}</option>`).join('');
+          const pick = choices.find(c => c.linked) || (!old && (choices.find(c => optionOf(c) === preset.tranche) || choices.find(c => c.ready)));
+          el.tranche.value = pick ? optionOf(pick) : '';
+        }
+        $('trancheField').hidden = !choices.length;
+
+        if (el.settled) el.settled.disabled = side === 'INIT';
+        const settled = side !== 'INIT' && (old ? wasSettled : checked(form, 'settled'));
+        el.settledAt.closest('.field').hidden = !settled;
+
         const amount = numVal(form, 'qty') * numVal(form, 'price');
         const fees = (numVal(form, 'fee') || 0) + (numVal(form, 'tax') || 0);
         const base = side === 'SELL' ? amount - fees : amount + fees;
-        const rate = twdCur ? 1 : numVal(form, 'fx');
-        $('tradePreview').textContent = ok(base) && base > 0 ? `${side === 'SELL' ? '入帳' : '扣款'}約 NT$${money(base * rate)}${twdCur ? '' : `（${money(base, 2)} USD）`}` : '填入股數與價格後會顯示台幣金額';
+        const total = base * (twdCur ? 1 : fxVal(form));
+        const verb = side === 'SELL' ? '入帳' : side === 'INIT' ? '成本' : '扣款';
+        let text = ok(base) && base > 0 ? `${verb}約 NT$${money(total)}${twdCur ? '' : `（${money(base, 2)} USD）`}` : '填入股數與價格後會顯示台幣金額';
+        if (old && ok(total) && Math.round(total) !== Math.round(C.tradeTwd(old))) {
+          text += `，原本是 NT$${money(C.tradeTwd(old))}`;
+          if (wasSettled) text += '。這筆已經核銷，會照上面的匯率重算；如果是銀行金額要改，請回上一頁用「取消核銷」重來';
+        }
+        $('tradePreview').textContent = text;
       },
       onSubmit: form => {
-        const currency = val(form, 'currency');
-        const side = val(form, 'side');
-        const t = C.normalizeTrade({
-          id: C.uid(), date: val(form, 'date'), bucket: val(form, 'bucket'), ticker: val(form, 'ticker'), name: val(form, 'name'),
+        const side = val(form, 'side'), currency = val(form, 'currency');
+        const settled = side !== 'INIT' && (old ? wasSettled : checked(form, 'settled'));
+        if (settled && !val(form, 'settledAt')) throw E.problem('請填銀行扣款／入帳時間', 'settledAt');
+        const saved = E.saveTrade(db, {
+          date: timeVal(form, 'date', old ? old.date : ''), bucket: val(form, 'bucket'), ticker: val(form, 'ticker'), name: val(form, 'name'), note: val(form, 'note'),
           currency, side, qty: numVal(form, 'qty'), price: numVal(form, 'price'), fee: numVal(form, 'fee') || 0, tax: numVal(form, 'tax') || 0,
-          fx: currency === 'TWD' ? 1 : numVal(form, 'fx'), stop: val(form, 'stop') ? numVal(form, 'stop') : null,
-          fxStatus: checked(form, 'settled') || currency === 'TWD' ? 'final' : 'estimate',
-          settledAt: checked(form, 'settled') && side !== 'INIT' ? C.nowIso() : null
-        }, 0, []);
-        if (t._invalid) throw Error(`請確認${t._invalid}`);
-        const next = C.clone(db); next.trades.push(t);
-        const before = C.computePositions(db).issues;
-        const issues = C.computePositions(next).issues.filter(i => !before.includes(i));
-        if (issues.length) throw Error(issues.join('；'));
-        if (commit(next, `新增 ${t.ticker} ${sideName(side)}`, `${t.ticker} ${sideName(side)}已記錄`)) { refreshQuotes(false); return true; }
-        return false;
+          fx: currency === 'TWD' ? 1 : fxVal(form), stop: val(form, 'stop') ? numVal(form, 'stop') : null,
+          settledAt: settled ? timeVal(form, 'settledAt', old ? old.settledAt : '') : null
+        }, id);
+        const [planId, trancheId] = (side === 'BUY' ? val(form, 'tranche') : '').split('|');
+        const next = E.linkTranche(saved.db, saved.trade, planId, trancheId);
+        const what = `${saved.trade.ticker} ${sideName(side)}`;
+        if (!commit(next, `${old ? '修改' : '新增'} ${what}`, `${what}${old ? '已修改' : '已記錄'}${planId && !old ? '，計畫這一批也標成已買進' : ''}`)) return false;
+        refreshQuotes('new');
+        return true;
       }
     });
   }
 
   function openSettle() {
-    const ids = [...document.querySelectorAll('.settle-pick:checked')].map(x => x.value);
+    const ids = [...ui.picks];
     const trades = ids.map(id => db.trades.find(t => t.id === id)).filter(Boolean);
     if (!trades.length) return;
     const currency = trades[0].currency;
     const netBase = trades.reduce((s, t) => s + (t.side === 'BUY' ? 1 : -1) * C.tradeBaseAmount(t), 0);
     const dir = netBase >= 0 ? '扣款' : '入帳';
     const small = currency === 'USD' && Math.abs(netBase) < C.SMALL_NET_USD;
+    // After "取消核銷", start from the bank date these trades had before.
+    const before = [...new Set(trades.map(t => t.unsettledFrom || ''))];
+    const carried = before.length === 1 ? before[0] : '';
     openSheet({
       title: `核銷 ${trades.length} 筆交割`, submitLabel: '完成核銷',
       body: `<div class="form-grid">
         <div class="preview full">${trades.map(t => `${esc(t.ticker)} ${sideName(t.side)} ${qty(t.qty)} 股`).join('、')}<br>${currency} 淨額 <strong>${money(Math.abs(netBase), 2)}</strong>，銀行應為${dir}</div>
-        ${field('settledAt', '銀行實際' + dir + '日', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
+        ${field('settledAt', '銀行實際' + dir + '日', { type: 'datetime-local', full: true, value: carried ? minute(carried) : localInput(), attrs: 'required', hint: carried ? '已帶入取消核銷前的日期' : '' })}
         ${currency === 'USD' ? field('actualTwd', `銀行實際${dir}（台幣）`, { attrs: small ? 'disabled' : '', hint: small ? '淨額太小，請改填成交匯率' : '輸入一次，系統會反算整批匯率' }) : field('actualTwd', `銀行實際${dir}（台幣）`)}
         ${currency === 'USD' ? field('actualFx', '或：銀行成交匯率', { hint: '和台幣金額擇一填寫' }) : ''}
         <div class="preview" id="settlePreview"></div>
@@ -666,130 +845,185 @@
     });
   }
 
-  function openBank() {
+  // With an id: edit or delete an earlier reading. Without: record a new one.
+  function openBank(id = '') {
     if (store.mode !== 'normal') return;
-    const p = db.bank.snapshots.length ? C.portfolio(db) : null;
-    const expected = p ? p.bank.expected : NaN;
+    const old = id ? db.bank.snapshots.find(x => x.id === id) : null;
+    if (id && !old) return;
+    const expected = C.bankSummary(db).expected;
+    const read = form => ({ date: timeVal(form, 'date', old ? old.date : ''), balance: numVal(form, 'balance'), reserved: numVal(form, 'reserved'), note: val(form, 'note') });
     openSheet({
-      title: '核對交割戶餘額', submitLabel: '記錄餘額',
+      title: old ? '修改核對紀錄' : '核對交割戶餘額', submitLabel: old ? '儲存修改' : '記錄餘額',
       body: `<div class="form-grid">
-        ${field('date', '查詢時間', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
-        ${field('balance', '銀行帳面餘額', { attrs: 'required min="0"', hint: ok(expected) ? `系統推算應為 ${money(expected)}` : '' })}
-        ${field('reserved', '圈存金額', { value: 0, attrs: 'min="0"' })}
-        ${field('note', '備註（選填）', { type: 'text' })}
+        ${field('date', '查詢時間', { type: 'datetime-local', full: true, value: old ? minute(old.date) : localInput(), attrs: 'required' })}
+        ${field('balance', '銀行帳面餘額', { value: old ? blank(old.balance) : '', attrs: 'required min="0"', hint: !old && ok(expected) ? `系統推算應為 ${money(expected)}` : '' })}
+        ${field('reserved', '圈存金額', { value: old ? blank(old.reserved) : 0, attrs: 'min="0"' })}
+        ${field('note', '備註（選填）', { type: 'text', value: old ? old.note : '', full: true })}
         <div class="preview" id="bankPreview"></div>
       </div>`,
+      buttons: old ? [{ label: '刪除', cls: 'btn-danger', run: () => deleteSnapshot('bank', old) }] : [],
       onInput: form => {
         const bal = numVal(form, 'balance'), out = $('bankPreview');
-        if (!ok(bal) || !ok(expected)) { out.className = 'preview'; out.textContent = ok(expected) ? '輸入銀行顯示的帳面餘額' : '第一次輸入，之後的交割與轉帳都會從這個數字往下推算'; return; }
+        out.className = 'preview';
+        if (old) {
+          try {
+            const after = C.bankSummary(E.saveBankSnapshot(db, read(form), id)).expected;
+            out.textContent = Math.round(after) === Math.round(expected) ? '目前應有餘額不變' : `目前應有餘額會從 ${money(expected)} 變成 ${money(after)}`;
+          } catch (e) { out.textContent = e.message; }
+          return;
+        }
+        if (!ok(bal) || !ok(expected)) { out.textContent = ok(expected) ? '輸入銀行顯示的帳面餘額' : '第一次輸入，之後的交割與轉帳都會從這個數字往下推算'; return; }
         const diff = bal - expected;
-        out.className = 'preview' + (Math.abs(diff) > 1 ? ' warn' : '');
+        if (Math.abs(diff) > 1) out.className = 'preview warn';
         out.textContent = Math.abs(diff) <= 1 ? '和系統推算一致 ✓' : `比系統推算${diff > 0 ? '多' : '少'} ${money(Math.abs(diff))} 元。可能有漏記的交割、轉帳或利息，記錄後差額會從這個時間點歸零`;
       },
       onSubmit: form => {
-        const balance = numVal(form, 'balance'), reserved = numVal(form, 'reserved') || 0;
-        if (!(balance >= 0)) throw Error('請填銀行帳面餘額');
-        if (reserved < 0 || reserved > balance) throw Error('圈存金額不能大於帳面餘額');
-        const date = C.normalizeTime(val(form, 'date'));
-        if (!date) throw Error('請填查詢時間');
-        const next = C.clone(db);
-        const diff = ok(expected) ? balance - expected : 0;
-        next.bank.snapshots.push({ id: C.uid(), date, balance, reserved, note: val(form, 'note') + (Math.abs(diff) > 1 ? `（與推算差 ${Math.round(diff)}）` : '') });
-        return commit(next, '核對交割戶餘額', Math.abs(diff) > 1 ? `已記錄，與推算差 ${signed(diff)} 元` : '交割戶餘額已記錄');
+        const input = read(form);
+        const diff = !old && ok(expected) && ok(input.balance) ? input.balance - expected : 0;
+        const off = Math.abs(diff) > 1;
+        if (off) input.note += `（與推算差 ${Math.round(diff)}）`;
+        return commit(E.saveBankSnapshot(db, input, id), old ? '修改交割戶核對紀錄' : '核對交割戶餘額', old ? '核對紀錄已修改' : off ? `已記錄，與推算差 ${signed(diff)} 元` : '交割戶餘額已記錄');
       }
     });
   }
 
-  function openBinance() {
+  function openBinance(id = '') {
     if (store.mode !== 'normal') return;
+    const old = id ? db.binance.snapshots.find(x => x.id === id) : null;
+    if (id && !old) return;
     const fx = C.fxRate(db);
     openSheet({
-      title: '更新幣安總資產', submitLabel: '記錄總資產',
+      title: old ? '修改總資產紀錄' : '更新幣安總資產', submitLabel: old ? '儲存修改' : '記錄總資產',
       body: `<div class="form-grid">
-        ${field('date', '查詢時間', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
-        ${field('total', '總資產（台幣）', { hint: '幣安「資產總覽」的台幣估值' })}
+        ${field('date', '查詢時間', { type: 'datetime-local', full: true, value: old ? minute(old.date) : localInput(), attrs: 'required' })}
+        ${field('total', '總資產（台幣）', { value: old ? blank(old.totalTwd) : '', hint: '幣安「資產總覽」的台幣估值' })}
         ${field('usdt', '或：總資產（USDT）', { hint: ok(fx) ? `以 ${fx} 換算` : '需要先設定匯率' })}
-        ${field('note', '備註（選填）', { type: 'text' })}
-        <p class="section-note full" style="padding:0">這只是記錄目前的價值，不會新增投入或損益。</p>
+        ${field('note', '備註（選填）', { type: 'text', value: old ? old.note : '', full: true })}
+        <p class="section-note full" style="padding:0">這只是記錄當時的價值，不會新增投入或損益。</p>
       </div>`,
+      buttons: old ? [{ label: '刪除', cls: 'btn-danger', run: () => deleteSnapshot('binance', old) }] : [],
       onSubmit: form => {
-        let total = numVal(form, 'total');
-        if (!ok(total) && ok(numVal(form, 'usdt')) && ok(fx)) total = numVal(form, 'usdt') * fx;
-        if (!(total >= 0)) throw Error('請填台幣或 USDT 總資產');
-        const date = C.normalizeTime(val(form, 'date'));
-        const next = C.clone(db);
-        next.binance.snapshots.push({ id: C.uid(), date, totalTwd: Math.round(total), note: val(form, 'note') });
-        return commit(next, '更新幣安總資產', '幣安總資產已更新');
+        const twd = numVal(form, 'total'), usdt = numVal(form, 'usdt');
+        // When editing, the TWD field starts filled in; only a changed value counts as typed.
+        if (ok(usdt) && ok(twd) && !(old && twd === old.totalTwd)) throw E.problem('台幣和 USDT 請擇一填寫', 'usdt');
+        if (ok(usdt) && !ok(fx)) throw E.problem('還沒有匯率可以換算，請直接填台幣', 'total');
+        const total = ok(usdt) ? usdt * fx : twd;
+        const next = E.saveBinanceSnapshot(db, { date: timeVal(form, 'date', old ? old.date : ''), totalTwd: total, note: val(form, 'note') }, id);
+        return commit(next, old ? '修改幣安總資產紀錄' : '更新幣安總資產', old ? '總資產紀錄已修改' : '幣安總資產已更新');
       }
     });
   }
 
-  function openCashEvent() {
+  // Say what the numbers will become before a reading they rest on is removed.
+  function deleteSnapshot(account, old) {
+    const next = E.removeSnapshot(db, account, old.id);
+    const bank = account === 'bank';
+    const pick = x => (bank ? C.bankSummary(x).expected : C.binanceSummary(x).pnl);
+    const before = pick(db), after = pick(next), label = bank ? '目前應有餘額' : '幣安損益';
+    const effect = !next[account].snapshots.length ? '這是最後一筆，刪除後總資產會暫時算不出來。'
+      : Math.round(before) === Math.round(after) ? `${label}不會改變。` : `${label}會從 ${money(before)} 變成 ${money(after)}。`;
+    if (!confirm(`確定刪除 ${dayTime(old.date)} 這筆紀錄？${effect}`)) return false;
+    return commit(next, bank ? '刪除交割戶核對紀錄' : '刪除幣安總資產紀錄', '紀錄已刪除');
+  }
+
+  function openCashEvent(id = '') {
     if (store.mode !== 'normal') return;
+    const old = id ? db.cashEvents.find(x => x.id === id) : null;
+    if (id && !old) return;
     const types = [['contribution', '新增投入到交割戶'], ['to_binance', '交割戶轉入幣安'], ['binance_in', '其他資金直接入金幣安'], ['from_binance', '幣安出金'], ['withdrawal', '從交割戶提領'], ['allocation', '調整配置本金（不動用現金）'], ['income', '股利／手續費折讓／利息入帳']];
+    if (old && old.type === 'bank_adjust') types.push(['bank_adjust', '交割戶對帳調整']);
     openSheet({
-      title: '記錄資金', submitLabel: '新增紀錄',
+      title: old ? '修改資金紀錄' : '記錄資金', submitLabel: old ? '儲存修改' : '新增紀錄',
       body: `<div class="form-grid">
-        ${select('type', '類型', types, 'contribution', true)}
-        ${field('amount', '金額（台幣）', { attrs: 'required min="0"' })}
-        ${field('date', '日期時間', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
-        ${select('bucket', '影響哪個本金', [['swing', '波段'], ['long', '長期'], ['', '都不影響']], 'swing')}
-        ${select('source', '資金來源', [['', '不指定'], ['self', '自有'], ['loan', '信貸'], ['family', '家人'], ['other', '其他']], '')}
+        ${select('type', '類型', types, old ? old.type : 'contribution', true)}
+        ${field('amount', '金額（台幣）', { value: old ? blank(old.amountTwd) : '', attrs: 'required', full: true })}
+        ${field('date', '日期時間', { type: 'datetime-local', full: true, value: old ? minute(old.date) : localInput(), attrs: 'required' })}
+        ${select('bucket', '影響哪個本金', [['swing', '波段'], ['long', '長期'], ['', '都不影響']], old ? old.bucket || '' : 'swing')}
+        ${select('source', '資金來源', [['', '不指定'], ['self', '自有'], ['loan', '信貸'], ['family', '家人'], ['other', '其他']], old ? old.source || '' : '')}
+        ${field('note', '備註（選填）', { type: 'text', value: old ? old.note : '', full: true })}
         <div class="preview" id="eventPreview"></div>
       </div>`,
       onInput: form => {
         const type = val(form, 'type');
-        const text = {
+        form.elements.bucket.disabled = type === 'income' || type === 'bank_adjust';
+        $('eventPreview').textContent = {
           contribution: '交割戶餘額增加，所選帳戶的本金增加',
           to_binance: '交割戶餘額減少，幣安投入增加；預設從波段本金扣除',
           binance_in: '不經過交割戶（例如信貸直接換 USDT），幣安投入增加',
           from_binance: '幣安投入減少，錢回到交割戶與所選本金',
-          withdrawal: '交割戶餘額減少，所選本金減少',
+          withdrawal: '交割戶餘額減少，所選本金減少。之後補回來時，記一筆「新增投入到交割戶」就會抵消',
           allocation: '只調整本金數字，不影響交割戶餘額（例如重新分配長期／波段）',
-          income: '交割戶餘額增加，計入投資損益（不算投入本金）'
-        }[type];
-        $('eventPreview').textContent = text;
+          income: '交割戶餘額增加，計入投資損益（不算投入本金）',
+          bank_adjust: '只調整交割戶餘額，不影響本金與損益'
+        }[type] || '';
       },
       onSubmit: form => {
         const type = val(form, 'type');
-        const e = C.normalizeEvent({
-          id: C.uid(), type, date: val(form, 'date'), amountTwd: numVal(form, 'amount'),
-          bucket: type === 'income' ? null : (val(form, 'bucket') || null), source: val(form, 'source') || null,
-          viaBank: ['contribution', 'to_binance', 'from_binance', 'withdrawal', 'income'].includes(type)
-        }, 0, []);
-        if (e._invalid) throw Error('請填金額與日期');
-        const next = C.clone(db); next.cashEvents.push(e);
-        return commit(next, C.EVENT_LABEL[type], `${C.EVENT_LABEL[type]}已記錄`);
+        const { db: next } = E.saveEvent(db, {
+          type, date: timeVal(form, 'date', old ? old.date : ''), amountTwd: numVal(form, 'amount'),
+          bucket: val(form, 'bucket') || null, source: val(form, 'source') || null, note: val(form, 'note')
+        }, id);
+        return commit(next, (old ? '修改' : '') + C.EVENT_LABEL[type], `${C.EVENT_LABEL[type]}${old ? '已修改' : '已記錄'}`);
       }
     });
   }
 
-  function openStrategy() {
+  function openStrategy(id = '') {
     if (store.mode !== 'normal') return;
+    const old = id ? db.binance.strategies.find(x => x.id === id) : null;
+    if (id && !old) return;
     openSheet({
-      title: '新增幣安策略結果', submitLabel: '新增策略',
+      title: old ? '修改幣安策略' : '新增幣安策略結果', submitLabel: old ? '儲存修改' : '新增策略',
       body: `<div class="form-grid">
-        ${field('name', '策略名稱', { type: 'text', value: 'BTCUSDT-GRID', attrs: 'required' })}
-        ${field('mode', '模式（選填）', { type: 'text', attrs: 'placeholder="例如 做多網格"' })}
-        ${field('open', '開始時間', { type: 'datetime-local', full: true, attrs: 'required' })}
-        ${field('close', '結束時間', { type: 'datetime-local', full: true, value: localInput(), attrs: 'required' })}
-        ${field('pnl', '總收益（USDT）', { attrs: 'required' })}
-        ${field('margin', '投入保證金（USDT）')}
-        ${field('returnPct', '報酬率（%）')}
-        ${field('leverage', '槓桿（選填）')}
+        ${field('name', '策略名稱', { type: 'text', value: old ? old.name : 'BTCUSDT-GRID', attrs: 'required' })}
+        ${field('mode', '模式（選填）', { type: 'text', value: old ? MODE_LABEL[old.mode] || old.mode || '' : '', attrs: 'placeholder="例如 做多網格"' })}
+        ${field('open', '開始時間', { type: 'datetime-local', full: true, value: old ? minute(old.open) : '', attrs: 'required' })}
+        ${field('close', '結束時間', { type: 'datetime-local', full: true, value: old ? minute(old.close) : localInput(), attrs: 'required' })}
+        ${field('pnl', '總收益（USDT）', { value: old ? blank(old.pnlUsdt) : '', attrs: 'required' })}
+        ${field('margin', '投入保證金（USDT）', { value: old ? blank(old.marginUsdt) : '' })}
+        ${field('returnPct', '報酬率（%）', { value: old ? blank(old.returnPct) : '', hint: '留空會用收益 ÷ 保證金計算' })}
+        ${field('leverage', '槓桿（選填）', { value: old ? blank(old.leverage) : '' })}
+        ${field('note', '備註（選填）', { type: 'text', value: old ? old.note || '' : '', full: true })}
+      </div>`,
+      buttons: old ? [{ label: '刪除', cls: 'btn-danger', run: () => (confirm(`確定刪除策略 ${old.name}？幣安總資產不會改變。`) ? commit(E.removeStrategy(db, id), '刪除幣安策略', '策略已刪除') : false) }] : [],
+      onSubmit: form => {
+        const mode = val(form, 'mode');
+        const next = E.saveStrategy(db, {
+          name: val(form, 'name').toUpperCase(), mode: old && mode === (MODE_LABEL[old.mode] || '') ? old.mode : mode,
+          open: timeVal(form, 'open', old ? old.open : ''), close: timeVal(form, 'close', old ? old.close : ''),
+          pnlUsdt: numVal(form, 'pnl'), marginUsdt: numVal(form, 'margin'), returnPct: numVal(form, 'returnPct'), leverage: C.num(val(form, 'leverage'), null), note: val(form, 'note')
+        }, id);
+        return commit(next, old ? '修改幣安策略' : '新增幣安策略', old ? '策略已修改' : '策略已新增');
+      }
+    });
+  }
+
+  function openReserve() {
+    if (store.mode !== 'normal') return;
+    const r = db.reserve, src = db.sources;
+    openSheet({
+      title: '保留資金與資金來源', submitLabel: '儲存',
+      body: `<div class="form-grid">
+        <p class="section-note full" style="padding:0">不拿來投資的錢。只是記錄，不會影響總資產與損益</p>
+        ${field('loanPayment', '信貸扣款帳戶', { value: blank(r.loanPayment), attrs: 'min="0"' })}
+        ${field('emergency', '緊急預備金', { value: blank(r.emergency), attrs: 'min="0"' })}
+        <p class="section-note full" style="padding:0;margin-top:6px">一開始投入的錢從哪裡來</p>
+        ${field('asOf', '起算日', { type: 'date', value: src.asOf ? src.asOf.slice(0, 10) : '' })}
+        ${field('loan', '信貸', { value: blank(src.loan), attrs: 'min="0"' })}
+        ${field('self', '自有', { value: blank(src.self), attrs: 'min="0"' })}
+        ${field('family', '家人', { value: blank(src.family), attrs: 'min="0"' })}
       </div>`,
       onSubmit: form => {
-        const s = { id: C.uid(), name: val(form, 'name').toUpperCase(), mode: val(form, 'mode'), open: C.normalizeTime(val(form, 'open')), close: C.normalizeTime(val(form, 'close')), pnlUsdt: numVal(form, 'pnl'), marginUsdt: numVal(form, 'margin'), returnPct: numVal(form, 'returnPct'), leverage: C.num(val(form, 'leverage'), null) };
-        if (!s.name || !s.open || !s.close || !ok(s.pnlUsdt)) throw Error('請填名稱、時間與收益');
-        if (!ok(s.returnPct) && s.marginUsdt > 0) s.returnPct = s.pnlUsdt / s.marginUsdt * 100;
-        const next = C.clone(db); next.binance.strategies.push(s);
-        return commit(next, '新增幣安策略', '策略已新增');
+        const input = { asOf: val(form, 'asOf') };
+        for (const k of ['loanPayment', 'emergency', 'loan', 'self', 'family']) input[k] = numVal(form, k);
+        return commit(E.saveReserve(db, input), '修改保留資金與來源', '已更新');
       }
     });
   }
 
   function openQuote() {
     const tickers = [...new Set([...C.portfolio(db).positions.map(r => r.ticker), ...(db.plans || []).map(pl => pl.refTicker)])];
+    if (!tickers.length) { toast('目前沒有需要報價的股票'); return; }
     openSheet({
       title: '手動報價', submitLabel: '儲存報價',
       body: `<div class="form-grid">
@@ -803,7 +1037,7 @@
       },
       onSubmit: form => {
         const price = numVal(form, 'price');
-        if (!(price > 0)) throw Error('請填價格');
+        if (!(price > 0)) throw E.problem('請填價格', 'price');
         const next = C.clone(db);
         next.quotes[val(form, 'ticker')] = { price, currency: val(form, 'currency'), asOf: C.nowIso(), source: '手動' };
         Object.assign(next, C.updatePlanHighs(next));
@@ -843,7 +1077,7 @@
           payment: numVal(form, 'payment') > 0 ? numVal(form, 'payment') : null, startDate: val(form, 'startDate'),
           fee: numVal(form, 'fee') || 0, interestPaid: numVal(form, 'interestPaid') || 0, principalRepaid: numVal(form, 'principalRepaid') || 0
         };
-        if (next.loan.principalRepaid > next.loan.principal) throw Error('已還本金不能大於原始本金');
+        if (next.loan.principalRepaid > next.loan.principal) throw E.problem('已還本金不能大於原始本金', 'principalRepaid');
         return commit(next, '更新信貸設定', '信貸設定已更新');
       }
     });
@@ -855,7 +1089,7 @@
       body: `<div class="form-grid">${field('rate', 'USD/TWD', { value: db.fx.USDTWD.rate || '', attrs: 'required', full: true })}</div>`,
       onSubmit: form => {
         const rate = numVal(form, 'rate');
-        if (!(rate > 20 && rate < 50)) throw Error('匯率看起來不合理，請確認');
+        if (!(rate > 20 && rate < 50)) throw E.problem('匯率看起來不合理，請確認', 'rate');
         const next = C.clone(db); next.fx.USDTWD = { rate, asOf: C.nowIso(), source: '手動' };
         return commit(next, '手動輸入匯率', '匯率已更新');
       }
@@ -868,54 +1102,70 @@
       body: `<div class="form-grid">${field('key', 'API 金鑰', { type: 'password', attrs: 'required autocomplete="off"', full: true, hint: '只存在這台裝置，不會寫進備份檔，也不會上傳到 GitHub' })}</div>`,
       onSubmit: form => {
         const key = val(form, 'key');
-        if (!key) throw Error('請貼上金鑰');
-        store.setKey(key); renderSettings(); refreshQuotes(true);
+        if (!key) throw E.problem('請貼上金鑰', 'key');
+        store.setKey(key); renderSettings(); refreshQuotes();
         return true;
       }
     });
   }
 
   /* ---------- market refresh ---------- */
-  async function refreshQuotes(force = true) {
-    if (ui.busy || store.mode !== 'normal') return;
+  // why: 'button' — the owner asked: fetch everything and explain what failed.
+  //      'open'   — launch or coming back: fetch what is out of date.
+  //      'new'    — a record was just saved: fetch only tickers without any price.
+  // The last two run in the background and must never cover, or overwrite, what the
+  // owner is doing.
+  async function refreshQuotes(why = 'button') {
+    if (store.mode !== 'normal') return;
+    if (ui.busy) { ui.refreshAgain = true; return; }
     ui.busy = true;
+    const asked = why === 'button';
+    const outdated = (asOf, hours) => asked || (why === 'open' && Date.now() - C.time(asOf) > hours * 36e5);
     const btn = $('refreshButton'); btn.disabled = true;
-    const msgs = [], errors = [];
-    let next = C.clone(db);
-    try {
+    const fresh = { fx: null, quotes: {} }, done = [], errors = [];
+    const getFx = async () => {
       const fx = db.fx.USDTWD;
-      if (force || !fx.rate || Date.now() - C.time(fx.asOf) > 6 * 36e5) {
-        try { const r = await Market.usdTwd(); next.fx.USDTWD = { rate: r.rate, asOf: C.nowIso(), source: r.source }; msgs.push(`匯率 ${r.rate}`); }
-        catch (e) { errors.push(e.message); }
-      }
+      if (fx.rate && !outdated(fx.asOf, 6)) return;
+      try { const r = await Market.usdTwd(); fresh.fx = { rate: r.rate, asOf: C.nowIso(), source: r.source }; done.push(`匯率 ${r.rate}`); }
+      catch (e) { errors.push(e.message); }
+    };
+    const getQuotes = async () => {
       const key = store.getKey();
-      if (key) {
-        const planRefs = (db.plans || []).map(pl => pl.refTicker);
-        const tickers = [...new Set([...C.computePositions(db).open.filter(p => p.currency === 'USD').map(p => p.ticker), ...planRefs])]
-          .filter(t => force || !db.quotes[t] || Date.now() - C.time(db.quotes[t].asOf) > 2 * 36e5);
-        const results = await Promise.allSettled(tickers.map(t => Market.finnhubQuote(t, key)));
-        let count = 0;
-        results.forEach((r, i) => {
-          if (r.status === 'fulfilled') { next.quotes[tickers[i]] = { price: r.value.price, currency: 'USD', asOf: C.normalizeTime(r.value.asOf), source: r.value.source }; count++; }
-          else errors.push(`${tickers[i]}：${r.reason instanceof TypeError ? '連不到報價服務' : r.reason.message}`);
-        });
-        if (count) msgs.push(`${count} 檔報價`);
-      } else if (force) errors.push('尚未設定 Finnhub 金鑰，美股報價請到設定頁設定或手動輸入');
-      if (msgs.length) {
-        next = C.updatePlanHighs(next);
+      if (!key) { if (asked) errors.push('尚未設定 Finnhub 金鑰，美股報價請到設定頁設定或手動輸入'); return; }
+      const wanted = [...C.computePositions(db).open.filter(p => p.currency === 'USD').map(p => p.ticker), ...(db.plans || []).map(pl => pl.refTicker)];
+      // Finnhub's free plan has US prices only; Taiwanese codes start with a digit.
+      const tickers = [...new Set(wanted)].filter(t => !/^\d/.test(t)).filter(t => !db.quotes[t] || outdated(db.quotes[t].asOf, 2));
+      const results = await Promise.allSettled(tickers.map(t => Market.finnhubQuote(t, key)));
+      results.forEach((r, i) => {
+        if (r.status === 'fulfilled') fresh.quotes[tickers[i]] = { price: r.value.price, currency: 'USD', asOf: C.normalizeTime(r.value.asOf), source: r.value.source };
+        else errors.push(`${tickers[i]}：${r.reason instanceof TypeError ? '連不到報價服務' : r.reason.message}`);
+      });
+      const count = Object.keys(fresh.quotes).length;
+      if (count) done.push(`${count} 檔報價`);
+    };
+    try {
+      await Promise.all([getFx(), getQuotes()]);
+      if (why !== 'new' && !errors.length) ui.checkedAt = Date.now();
+      if (done.length) {
+        // The fetch took a while: merge into the data as it is now, not as it was.
+        syncFromStorage();
         // Market data is not an edit: save without a history version.
-        db = store.save(next, '更新行情', { quiet: true });
+        db = store.save(E.applyMarket(db, fresh), '更新行情', { quiet: true });
         render();
       }
-      if (errors.length) showError('部分資料沒更新：' + errors.join('；') + `。舊資料仍保留。（版本 ${APP_VERSION}）`);
-      else if (msgs.length) toast('已更新' + msgs.join('、'));
-      else if (force) toast('行情已是最新');
-    } catch (e) { showError(e.message); }
-    finally { ui.busy = false; btn.disabled = false; }
+      if (errors.length && asked) showError('部分資料沒更新：' + errors.join('；') + `。舊資料仍保留。（版本 ${APP_VERSION}）`);
+      else if (errors.length) toast(navigator.onLine === false ? '目前離線，先用上次的匯率與報價' : '部分行情沒更新，先用上次的數字', { wait: true });
+      else if (done.length && why !== 'new') toast('已更新' + done.join('、'), { wait: !asked });
+    } catch (e) { if (asked) showError(e.message); else toast(e.message, { wait: true }); }
+    finally {
+      ui.busy = false; btn.disabled = false;
+      if (ui.refreshAgain) { ui.refreshAgain = false; refreshQuotes('new'); }
+    }
   }
 
   /* ---------- import / export ---------- */
   function exportDb() {
+    if (syncFromStorage()) render();
     const next = C.clone(db);
     next.meta.lastExportAt = C.nowIso();
     const blob = new Blob([JSON.stringify(next, null, 2)], { type: 'application/json' });
@@ -951,20 +1201,28 @@
         catch (e) { showError(e.message); return false; }
         loadWarnings = report.warnings;
         render(); showView('overview'); toast('匯入完成');
-        refreshQuotes(false);
+        refreshQuotes('open');
         return true;
       }
     });
   }
 
   /* ---------- feedback ---------- */
-  function toast(message) {
-    const t = $('toast'); t.textContent = message; t.classList.add('show');
-    clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), 2800);
+  // wait: background news lets the current message finish instead of replacing it.
+  function toast(message, { wait = false } = {}) {
+    const t = $('toast');
+    if (wait && t.classList.contains('show')) { toast.next = message; return; }
+    toast.next = '';
+    t.textContent = message; t.classList.add('show');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => {
+      t.classList.remove('show');
+      const next = toast.next;
+      if (next) toast.timer = setTimeout(() => toast(next), 250);
+    }, 2800);
   }
   function showError(message) {
-    const sheet = $('sheet');
-    if (sheet.open) { const err = $('sheetError'); if (err) { err.hidden = false; err.textContent = message; return; } }
+    if ($('sheet').open && showSheetError(message)) return;
     openSheet({ title: '需要處理', body: `<p>${esc(message)}</p>`, submitLabel: '知道了' });
   }
 
@@ -972,18 +1230,23 @@
   function onClick(ev) {
     const el = ev.target.closest('[data-act],[data-hold],[data-tfilter],[data-perf],[data-setupdown]');
     if (!el || el.disabled) return;
-    if (el.dataset.hold) { ui.holdFilter = el.dataset.hold; renderHoldings(C.portfolio(db)); return; }
-    if (el.dataset.tfilter) { ui.tradeFilter = el.dataset.tfilter; renderTrades(C.portfolio(db)); return; }
-    if (el.dataset.perf) { ui.perf = el.dataset.perf; renderPerformance(C.portfolio(db)); return; }
+    const p = () => current || C.portfolio(db);
+    if (el.dataset.hold) { ui.holdFilter = el.dataset.hold; renderHoldings(p()); return; }
+    if (el.dataset.tfilter) { ui.tradeFilter = el.dataset.tfilter; ui.tradeLimit = PAGE; renderTradeList(p()); return; }
+    if (el.dataset.perf) { ui.perf = el.dataset.perf; renderPerformance(p()); return; }
     if (el.dataset.setupdown) { commit({ ...C.clone(db), settings: { ...db.settings, upColor: el.dataset.setupdown } }, '變更漲跌顏色'); return; }
     const act = el.dataset.act;
     const actions = {
-      refresh: () => refreshQuotes(true), bank: openBank, binance: openBinance, export: exportDb, import: () => $('fileInput').click(),
+      refresh: () => refreshQuotes(), export: exportDb, import: () => $('fileInput').click(),
+      bank: () => openBank(), bankEdit: () => openBank(el.dataset.id), binance: () => openBinance(), binanceEdit: () => openBinance(el.dataset.id),
       gotoTrades: () => showView('trades'), gotoFunds: () => showView('funds'), gotoHoldings: () => showView('holdings'),
-      addTrade: openAddTrade, settle: openSettle, trade: () => openTrade(el.dataset.id), position: () => openPosition(el.dataset.key),
-      event: () => openEvent(el.dataset.id), cashEvent: openCashEvent, strategy: openStrategy, quote: openQuote, loan: openLoan,
+      alerts: () => { ui.allAlerts = !ui.allAlerts; renderOverview(p()); },
+      moreTrades: () => { ui.tradeLimit += PAGE; renderTradeList(p()); }, moreEvents: () => { ui.eventLimit += PAGE; renderFunds(p()); },
+      addTrade: () => openTradeForm(), settle: openSettle, trade: () => openTrade(el.dataset.id), position: () => openPosition(el.dataset.key),
+      event: () => openEvent(el.dataset.id), cashEvent: () => openCashEvent(), reserve: openReserve,
+      strategy: () => openStrategy(), strategyEdit: () => openStrategy(el.dataset.id), quote: openQuote, loan: openLoan,
       fxManual: openFxManual, finnhub: openFinnhub,
-      plan: () => openPlan(el.dataset.plan), planNew: () => openPlan(undefined, true), planDone: () => markTranche(el.dataset.plan, el.dataset.tranche, true), planUndo: () => { if (confirm('取消這個加碼點的「已買進」標記？')) markTranche(el.dataset.plan, el.dataset.tranche, false); },
+      plan: () => openPlan(el.dataset.plan), planNew: () => openPlan(undefined, true), planDone: () => buyTranche(el.dataset.plan, el.dataset.tranche), planUndo: () => { if (confirm('取消這個加碼點的「已買進」標記？')) markTranche(el.dataset.plan, el.dataset.tranche, false); },
       finnhubRemove: () => { store.setKey(''); renderSettings(); toast('金鑰已從這台裝置移除'); },
       restore: () => {
         if (!confirm('確定還原到這個版本？目前的資料會先保留在還原紀錄裡。')) return;
@@ -1003,13 +1266,26 @@
     $('refreshButton').innerHTML = ICON.refresh; $('addButton').innerHTML = ICON.plus; $('settingsButton').innerHTML = ICON.settings;
     $('tabbar').addEventListener('click', ev => { const b = ev.target.closest('[data-view]'); if (b) showView(b.dataset.view); });
     $('settingsButton').onclick = () => showView(ui.view === 'settings' ? 'overview' : 'settings');
-    $('addButton').onclick = openAddTrade;
-    $('refreshButton').onclick = () => refreshQuotes(true);
+    $('addButton').onclick = () => openTradeForm();
+    $('refreshButton').onclick = () => refreshQuotes();
     document.addEventListener('click', onClick);
+    document.addEventListener('toggle', ev => { const id = ev.target.dataset && ev.target.dataset.disc; if (id) ui.open[ev.target.open ? 'add' : 'delete'](id); }, true);
     $('fileInput').onchange = ev => { const f = ev.target.files[0]; ev.target.value = ''; if (f) importFile(f); };
+    store.markVersion(APP_VERSION);          // keep a restore point before this version writes anything
     render();
     if (loadWarnings.length) showError('部分紀錄格式有誤，已保留但暫不計入：' + loadWarnings.join('；'));
-    if (store.mode === 'normal' && (db.trades.length || db.cashEvents.length)) setTimeout(() => refreshQuotes(false), 600);
+    const hasData = () => store.mode === 'normal' && (db.trades.length || db.cashEvents.length);
+    if (hasData()) setTimeout(() => refreshQuotes('open'), 600);
+    // Another window saved, or the app came back from the background (an installed
+    // app can stay in memory for days without reloading).
+    window.addEventListener('storage', ev => { if ((ev.key === window.Storage.KEYS.db || ev.key === null) && syncFromStorage()) render(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (syncFromStorage()) render();
+      if (hasData() && Date.now() - ui.checkedAt > 15 * 6e4) refreshQuotes('open');
+    });
+    // Everything lives in this browser, so ask it not to evict the data when space is low.
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 
