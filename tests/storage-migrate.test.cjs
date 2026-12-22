@@ -46,6 +46,59 @@ test('a failed write is reported instead of swallowed', () => {
   assert.throws(() => store.save(C.emptyDb()), /儲存空間不足/);
 });
 
+test('a window that is behind can never overwrite newer data', () => {
+  const mem = memoryStorage();
+  const phone = S.createStore(mem), tab = S.createStore(mem);
+  let a = phone.load().db; tab.load();
+  a = phone.save({ ...a, reserve: { loanPayment: 1, emergency: 0 } }, 'phone');
+  assert.equal(tab.changedElsewhere(), true);
+  assert.equal(phone.changedElsewhere(), false);
+  const stale = C.emptyDb();
+  assert.throws(() => tab.save(stale, 'tab'), e => e.code === S.CONFLICT);
+  assert.throws(() => tab.save(stale, 'nav', { quiet: true }), e => e.code === S.CONFLICT, 'background writes too');
+  assert.equal(JSON.parse(mem.data[S.KEYS.db]).reserve.loanPayment, 1);
+  // after reloading, the same edit goes through on top of the newer data
+  const fresh = tab.load().db;
+  assert.equal(fresh.reserve.loanPayment, 1);
+  tab.save({ ...fresh, reserve: { loanPayment: 1, emergency: 2 } }, 'tab');
+  assert.deepEqual(JSON.parse(mem.data[S.KEYS.db]).reserve, { loanPayment: 1, emergency: 2 });
+  // replacing everything is the owner's explicit choice, and stays undoable
+  phone.replace(C.emptyDb(), 'import');
+  assert.equal(phone.readHistory()[0].reason, 'import');
+  assert.equal(JSON.parse(phone.readHistory()[0].data).reserve.emergency, 2);
+});
+
+test('the first launch of a new version keeps the data exactly as the old one left it', () => {
+  const raw = JSON.stringify({ ...C.emptyDb(), reserve: { loanPayment: 7, emergency: 0 } });
+  const mem = memoryStorage({ [S.KEYS.db]: raw });
+  const store = S.createStore(mem);
+  store.load();
+  assert.equal(store.markVersion('1.4.0'), true);
+  assert.equal(mem.data[S.KEYS.db], raw, 'the data itself is not touched');
+  assert.equal(store.readHistory()[0].data, raw);
+  assert.match(store.readHistory()[0].reason, /更新到 1\.4\.0 之前/);
+  assert.equal(store.markVersion('1.4.0'), false);
+  assert.equal(store.readHistory().length, 1, 'only once per version');
+  assert.equal(S.createStore(memoryStorage()).markVersion('1.4.0'), false, 'nothing to keep on a new device');
+});
+
+test('when storage is full, old versions are given up before a new edit is', () => {
+  const mem = memoryStorage();
+  const set = mem.setItem, size = () => Object.values(mem.data).reduce((n, v) => n + v.length, 0);
+  const store = S.createStore(mem);
+  let db = store.load().db;
+  for (let i = 0; i < 5; i++) db = store.save({ ...db, reserve: { loanPayment: i, emergency: 0 } }, 'edit ' + i);
+  const cap = size() + 50;
+  mem.setItem = (k, v) => {
+    if (size() - (mem.data[k] || '').length + v.length > cap) { const e = Error('full'); e.name = 'QuotaExceededError'; throw e; }
+    set(k, v);
+  };
+  const before = store.readHistory().length;
+  db = store.save({ ...db, meta: { ...db.meta, note: 'x'.repeat(1500) } }, 'big edit');
+  assert.equal(JSON.parse(mem.data[S.KEYS.db]).meta.note.length, 1500);
+  assert.ok(store.readHistory().length < before + 1 && store.readHistory().length > 0);
+});
+
 function legacyBackup() {
   return {
     transactions: [
@@ -125,4 +178,11 @@ test('Finnhub requests carry the key as a query parameter (custom headers fail C
   await Market.finnhubQuote('BRK.B', 'abc 123', fetcher);
   assert.match(seen.url, /symbol=BRK\.B&token=abc%20123$/);
   assert.equal(seen.opts.headers, undefined);
+  assert.ok(seen.opts.signal, 'a request that never answers is given up on');
+});
+
+test('a request that takes too long is reported in plain words', async () => {
+  const slow = async () => { const e = Error('signal timed out'); e.name = 'TimeoutError'; throw e; };
+  await assert.rejects(Market.finnhubQuote('AAA', 'k', slow), /等太久沒有回應/);
+  await assert.rejects(Market.usdTwd(slow), /匯率抓取失敗.*等太久沒有回應/);
 });

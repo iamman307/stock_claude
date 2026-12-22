@@ -5,6 +5,14 @@
 (function (root) {
   'use strict';
   const MAX_QUOTE_AGE = 7 * 864e5;
+  const PATIENCE = 12000;
+
+  // On a bad connection a request can hang for minutes. Give up and say so.
+  async function request(fetcher, url) {
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(PATIENCE) : undefined;
+    try { return await fetcher(url, { cache: 'no-store', signal }); }
+    catch (e) { throw e && e.name === 'TimeoutError' ? Error('等太久沒有回應') : e; }
+  }
 
   function parseFinnhub(payload, fetchedAt = Date.now()) {
     if (payload && payload.error) throw Error(String(payload.error));
@@ -21,7 +29,7 @@
   // caches cross-origin URLs, so the key is not stored anywhere on the device.
   async function finnhubQuote(symbol, key, fetcher = root.fetch.bind(root)) {
     const url = 'https://finnhub.io/api/v1/quote?symbol=' + encodeURIComponent(symbol) + '&token=' + encodeURIComponent(key);
-    const res = await fetcher(url, { cache: 'no-store' });
+    const res = await request(fetcher, url);
     if (!res.ok) throw Error(res.status === 429 ? '請求太頻繁，請稍後再試' : res.status === 401 || res.status === 403 ? '金鑰無效' : '報價服務錯誤 ' + res.status);
     return parseFinnhub(await res.json());
   }
@@ -37,7 +45,7 @@
     const errors = [];
     for (const src of FX_SOURCES) {
       try {
-        const res = await fetcher(src.url, { cache: 'no-store' });
+        const res = await request(fetcher, src.url);
         if (!res.ok) throw Error('HTTP ' + res.status);
         const got = src.pick(await res.json());
         if (!got || !(got.rate > 20 && got.rate < 50)) throw Error('匯率數值異常');

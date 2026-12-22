@@ -237,7 +237,7 @@ test('dip-buying plan: drawdown, triggers, ratcheting high and concentration lim
   assert.deepEqual(pl.ready.map(t => t.dropPct), [0, 10]);
   assert.equal(pl.next.dropPct, 20);
   near(pl.next.triggerPrice, 240);
-  near(pl.next.gapPct, (270 / 240 - 1) * 100);
+  near(pl.next.gapPct, (1 - 240 / 270) * 100);   // 270 has to fall 11.1% to reach 240
   // 32,000 of AVGO in an 82,000 pool = 39% > 30%
   assert.ok(pl.limits[0].over);
   assert.match(C.alerts(db, p, NOW).map(a => a.text).join('\n'), /已到加碼點/);
@@ -275,4 +275,25 @@ test('dip-buying plan deadline: untriggered tranches unlock one per period after
   assert.equal(pl.tranches[2].dueDate, '2027-01-31', 'only tranches still waiting on price take a time slot');
   assert.equal(C.normalizePlan({ refTicker: 'X', tranches: [] }).deadline, '');
   assert.equal(C.normalizePlan({ refTicker: 'X', everyMonths: 0 }).everyMonths, 1);
+});
+
+test('alerts: decisions come before data that is merely old', () => {
+  const db = dbWith({
+    trades: [trade({ date: '2026-09-01T22:00' })],
+    quotes: { AAA: { price: 80, currency: 'USD', asOf: '2026-10-01T05:00:00+08:00' } },
+    bank: { snapshots: [{ id: 's', date: '2026-09-02', balance: 1, reserved: 0 }] },
+    binance: { snapshots: [{ id: 'b', date: '2026-09-02', totalTwd: 1 }], strategies: [] },
+    cashEvents: [{ id: 'a', date: '2026-09-01', type: 'allocation', amountTwd: 100000, bucket: 'swing' }],
+    plans: [{ refTicker: 'AAA', high: 100, tranches: [{ dropPct: 10, ticker: 'AAA', amountTwd: 1000 }] }]
+  });
+  assert.deepEqual(C.alerts(db, C.portfolio(db, NOW), NOW).map(a => a.action), ['plan', 'backup', 'quotes', 'bank', 'binance']);
+});
+
+test('money taken out of Binance is its own line, not a negative source', () => {
+  const db = dbWith({
+    binance: { snapshots: [{ id: 'x', date: '2026-10-01', totalTwd: 60000 }], strategies: [] },
+    cashEvents: [{ id: 'a', date: '2026-08-09', type: 'binance_in', amountTwd: 100000, source: 'loan' }, { id: 'b', date: '2026-09-09', type: 'from_binance', amountTwd: 30000, viaBank: true }]
+  });
+  const s = C.binanceSummary(db, NOW);
+  assert.deepEqual([s.bySource, s.withdrawn, s.netFunding, s.pnl], [{ loan: 100000 }, 30000, 70000, -10000]);
 });
