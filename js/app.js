@@ -2,7 +2,7 @@
    the data goes through Edit; this file only renders and reads forms. */
 (function () {
   'use strict';
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.4.1';
   const C = window.Core;
   const E = window.Edit;
   const PAGE = 50;                 // rows a long list shows at a time
@@ -726,6 +726,25 @@
     const shownFx = ok(v.fx) ? String(C.round(v.fx, 4)) : '';
     const fxVal = form => (val(form, 'fx') === shownFx ? C.num(v.fx) : numVal(form, 'fx'));
     const chosen = new Set();      // fields the owner filled in by hand
+    const read = form => {
+      const side = val(form, 'side'), currency = val(form, 'currency');
+      const settled = side !== 'INIT' && (old ? wasSettled : checked(form, 'settled'));
+      return {
+        date: timeVal(form, 'date', old ? old.date : ''), bucket: val(form, 'bucket'), ticker: val(form, 'ticker'), name: val(form, 'name'), note: val(form, 'note'),
+        currency, side, qty: numVal(form, 'qty'), price: numVal(form, 'price'), fee: numVal(form, 'fee') || 0, tax: numVal(form, 'tax') || 0,
+        fx: currency === 'TWD' ? 1 : fxVal(form), stop: val(form, 'stop') ? numVal(form, 'stop') : null,
+        settledAt: settled ? timeVal(form, 'settledAt', old ? old.settledAt : '') : null
+      };
+    };
+    // What saving would do to the amount of a trade that is already in the ledger.
+    const effect = form => {
+      let r;
+      try { r = E.saveTrade(db, read(form), id); } catch (e) { return ''; }
+      const was = C.tradeTwd(old), is = C.tradeTwd(r.trade);
+      if (r.kept) return `銀行金額維持 NT$${money(r.kept.netTwd)}，匯率改成 ${r.kept.rate.toFixed(4)}${r.kept.count > 1 ? `（同一批的 ${r.kept.count} 筆一起更新）` : ''}`;
+      if (Math.round(was) === Math.round(is)) return '';
+      return `台幣金額從 NT$${money(was)} 變成 NT$${money(is)}${wasSettled ? '（照交割匯率重算）。銀行金額不是這樣的話，請回上一頁用「取消核銷」重新輸入' : ''}`;
+    };
     openSheet({
       title: old ? `編輯 ${old.ticker} ${sideName(old.side)}` : '記一筆交易', submitLabel: old ? '儲存修改' : '新增交易',
       body: `<div class="form-grid">
@@ -782,23 +801,13 @@
         const base = side === 'SELL' ? amount - fees : amount + fees;
         const total = base * (twdCur ? 1 : fxVal(form));
         const verb = side === 'SELL' ? '入帳' : side === 'INIT' ? '成本' : '扣款';
-        let text = ok(base) && base > 0 ? `${verb}約 NT$${money(total)}${twdCur ? '' : `（${money(base, 2)} USD）`}` : '填入股數與價格後會顯示台幣金額';
-        if (old && ok(total) && Math.round(total) !== Math.round(C.tradeTwd(old))) {
-          text += `，原本是 NT$${money(C.tradeTwd(old))}`;
-          if (wasSettled) text += '。這筆已經核銷，會照上面的匯率重算；如果是銀行金額要改，請回上一頁用「取消核銷」重來';
-        }
-        $('tradePreview').textContent = text;
+        const amounts = ok(base) && base > 0 ? `${verb}約 NT$${money(total)}${twdCur ? '' : `（${money(base, 2)} USD）`}` : '填入股數與價格後會顯示台幣金額';
+        $('tradePreview').textContent = (old && effect(form)) || amounts;
       },
       onSubmit: form => {
-        const side = val(form, 'side'), currency = val(form, 'currency');
-        const settled = side !== 'INIT' && (old ? wasSettled : checked(form, 'settled'));
-        if (settled && !val(form, 'settledAt')) throw E.problem('請填銀行扣款／入帳時間', 'settledAt');
-        const saved = E.saveTrade(db, {
-          date: timeVal(form, 'date', old ? old.date : ''), bucket: val(form, 'bucket'), ticker: val(form, 'ticker'), name: val(form, 'name'), note: val(form, 'note'),
-          currency, side, qty: numVal(form, 'qty'), price: numVal(form, 'price'), fee: numVal(form, 'fee') || 0, tax: numVal(form, 'tax') || 0,
-          fx: currency === 'TWD' ? 1 : fxVal(form), stop: val(form, 'stop') ? numVal(form, 'stop') : null,
-          settledAt: settled ? timeVal(form, 'settledAt', old ? old.settledAt : '') : null
-        }, id);
+        const input = read(form), side = input.side;
+        if (input.settledAt === '') throw E.problem('請填銀行扣款／入帳時間', 'settledAt');
+        const saved = E.saveTrade(db, input, id);
         const [planId, trancheId] = (side === 'BUY' ? val(form, 'tranche') : '').split('|');
         const next = E.linkTranche(saved.db, saved.trade, planId, trancheId);
         const what = `${saved.trade.ticker} ${sideName(side)}`;

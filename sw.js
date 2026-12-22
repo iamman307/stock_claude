@@ -1,7 +1,7 @@
 // Network first with a complete offline copy: an update is never stuck behind an old
 // cache, and what opens offline is always one consistent version of the app.
 // Only the app's own files are cached; market-data requests are never stored.
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const PREFIX = 'stock-claude-';
 const CACHE = PREFIX + 'v' + VERSION;
 // Exactly the URLs index.html asks for, version included.

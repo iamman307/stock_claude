@@ -555,6 +555,7 @@
       const t = next.trades.find(x => x.id === id);
       t.fx = rate; t.fxStatus = 'final'; t.settledAt = settledAt;
       t.settlementTwd = tradeBaseAmount(t) * rate;
+      t.settledBy = fxIn > 0 && currency !== 'TWD' ? 'rate' : 'amount';   // which of the two the bank statement gave
       delete t.unsettledFrom;
     }
     return { db: next, rate, netBase, netTwd: netBase * rate, warnings };
@@ -708,7 +709,7 @@
   }
 
   const api = {
-    SCHEMA, SCHEMA_VERSION, BUCKETS, BUCKET_LABEL, SOURCES, SOURCE_LABEL, EVENT_TYPES, EVENT_LABEL, SMALL_NET_USD,
+    SCHEMA, SCHEMA_VERSION, BUCKETS, BUCKET_LABEL, SOURCES, SOURCE_LABEL, EVENT_TYPES, EVENT_LABEL, SMALL_NET_USD, FX_DEVIATION_WARN,
     isNum, num, sum, clone, round, uid, normalizeTime, toTaipeiIso, time, taipeiDate, nowIso,
     emptyDb, normalizeDb, normalizeTrade, normalizeEvent,
     tradeBaseAmount, tradeTwd, tradeBankTwd, isPending,
