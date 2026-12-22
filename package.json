@@ -1,6 +1,6 @@
 {
   "name": "stock-claude",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "Local-first personal investment ledger PWA",
   "scripts": {

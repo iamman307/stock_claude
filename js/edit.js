@@ -6,7 +6,7 @@
 (function (root) {
   'use strict';
   const Core = root.Core || (typeof require === 'function' ? require('./core.js') : null);
-  const { isNum, num, clone, uid, time, normalizeTime, normalizeTrade, normalizeEvent, tradeBaseAmount, computePositions } = Core;
+  const { isNum, num, sum, clone, uid, time, normalizeTime, normalizeTrade, normalizeEvent, tradeBaseAmount, tradeTwd, computePositions } = Core;
 
   // `field` names the form input the message is about, so the form can point at it.
   const problem = (message, field = '') => Object.assign(Error(message), { field });
@@ -42,8 +42,32 @@
     if (fresh.length) throw problem(prefix + fresh.join('；'), 'qty');
   }
 
+  // What the bank charged is a fact; a typo in the ledger does not change it. When a
+  // trade that was settled by amount is corrected and its rate was left alone, keep
+  // the amount of the whole batch and work the shared rate out again.
+  // Mutates `next`. Returns null when the rate has to be kept instead: the batch was
+  // settled by rate, or the correction is so large that the amount cannot fit it.
+  function keepBankAmount(db, next, old, t) {
+    if (!old.settledAt || !t.settledAt || old.side === 'INIT' || t.side === 'INIT') return null;
+    if (old.currency !== 'USD' || t.currency !== 'USD' || t.fx !== old.fx) return null;
+    const out = x => (x.side === 'BUY' ? 1 : -1);
+    const batch = settledWith(db, old.id);
+    const netTwd = sum(batch, x => out(x) * tradeTwd(x));
+    // Older records do not say how they were settled, but a bank amount is whole dollars.
+    const byAmount = batch.every(x => (x.settledBy ? x.settledBy === 'amount' : Math.abs(netTwd - Math.round(netTwd)) < 0.01));
+    if (!byAmount) return null;
+    const after = next.trades.filter(x => batch.some(y => y.id === x.id));
+    const netBase = sum(after, x => out(x) * tradeBaseAmount(x));
+    if (batch.length > 1 && Math.abs(netBase) < Core.SMALL_NET_USD) return null;
+    const rate = netTwd / netBase;
+    if (!(Math.abs(rate / old.fx - 1) <= Core.FX_DEVIATION_WARN)) return null;
+    for (const x of after) { x.fx = rate; x.settlementTwd = tradeBaseAmount(x) * rate; }
+    return { rate, netTwd: Math.abs(netTwd), count: after.length };
+  }
+
   // Adds a trade, or edits one when `id` is given. Fields the form does not show
-  // (imported notes, broker data) are kept.
+  // (imported notes, broker data) are kept. `kept` tells whether the bank amount of a
+  // settled trade was preserved by adjusting its rate.
   function saveTrade(db, input, id = '') {
     const old = existing(db.trades, id, '交易');
     const t = normalizeTrade({ ...(old || { id: uid() }), ...input, ...(old ? { id: old.id } : {}) }, 0, []);
@@ -53,7 +77,8 @@
     const datesChanged = !old || old.date !== t.date || old.settledAt !== t.settledAt;
     if (t.settledAt && datesChanged && t.settledAt.slice(0, 10) < t.date.slice(0, 10)) throw problem('銀行扣款／入帳日不能早於成交日', 'settledAt');
     t.fxStatus = t.side === 'INIT' || t.currency === 'TWD' || t.settledAt ? 'final' : 'estimate';
-    if (!old || MONEY_FIELDS.some(k => old[k] !== t[k])) {
+    const recount = !old || MONEY_FIELDS.some(k => old[k] !== t[k]);
+    if (recount) {
       t.settlementTwd = t.settledAt ? tradeBaseAmount(t) * t.fx : null;
       // A broker P/L total belongs to the old numbers; fall back to the calculation.
       t.brokerPnlBase = t.brokerPnlTwd = t.tradeReturnPct = null;
@@ -62,8 +87,9 @@
     if (t.side !== 'INIT' && !t.settledAt) t.settlementTwd = null;
     const next = clone(db);
     next.trades = put(next.trades, t);
+    const kept = old && recount ? keepBankAmount(db, next, old, t) : null;
     assertNoNewIssues(db, next);
-    return { db: next, trade: t };
+    return { db: next, trade: t, kept };
   }
 
   function removeTrade(db, id) {
@@ -90,7 +116,7 @@
     for (const t of next.trades) {
       if (!ids.includes(t.id)) continue;
       t.unsettledFrom = t.settledAt;   // offered as the default bank date next time
-      t.settledAt = null; t.settlementTwd = null;
+      t.settledAt = null; t.settlementTwd = null; delete t.settledBy;
       t.fxStatus = t.currency === 'TWD' ? 'final' : 'estimate';
     }
     return { db: next, ids };

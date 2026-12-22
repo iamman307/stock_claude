@@ -89,6 +89,33 @@ test('undoing a settlement reopens the whole batch, and settling again gives the
   assert.throws(() => E.unsettle(undone, 'a'), /還沒有核銷/);
 });
 
+test('correcting a settled trade keeps what the bank charged and works the rate out again', () => {
+  const pending = dbWith({ trades: [trade({ id: 'a', date: '2026-10-01T22:00', settledAt: null, fxStatus: 'estimate' }), trade({ id: 'b', ticker: 'BBB', date: '2026-10-01T22:30', settledAt: null, fxStatus: 'estimate', qty: 5 }), trade({ id: 's', ticker: 'AAA', side: 'SELL', qty: 2, date: '2026-10-01T23:00', settledAt: null, fxStatus: 'estimate' })] });
+  const settle = (ids, by) => C.settleBatch(pending, { ids, settledAt: '2026-10-02T10:42', referenceFx: 32, ...by }).db;
+  const net = d => d.trades.filter(t => t.settledAt).reduce((n, t) => n - C.tradeBankTwd(t), 0);
+  // alone: 100 was really 99.5
+  let r = E.saveTrade(settle(['a'], { actualTwd: 32100 }), { price: 99.5 }, 'a');
+  near(r.trade.settlementTwd, 32100); near(r.trade.fx, 32100 / 995); near(r.kept.rate, 32100 / 995);
+  // in a batch with a sale: the net stays, and everything settled together still shares one rate
+  r = E.saveTrade(settle(['a', 'b', 's'], { actualTwd: 41700 }), { price: 99 }, 'b');
+  near(net(r.db), 41700); assert.equal(r.kept.count, 3);
+  assert.equal(new Set(r.db.trades.map(t => t.fx)).size, 1);
+  // older records do not say how they were settled: whole dollars mean an amount
+  const old = settle(['a'], { actualTwd: 32100 }); delete old.trades[0].settledBy;
+  near(E.saveTrade(old, { fee: 1 }, 'a').trade.settlementTwd, 32100);
+  // settled by a quoted rate, or a new rate typed in: the rate is the fact
+  r = E.saveTrade(settle(['a'], { actualFx: 32.123 }), { price: 99.5 }, 'a');
+  assert.deepEqual([r.kept, r.trade.fx], [null, 32.123]);
+  r = E.saveTrade(settle(['a'], { actualTwd: 32100 }), { price: 99.5, fx: 32 }, 'a');
+  assert.deepEqual([r.kept, r.trade.settlementTwd], [null, 995 * 32]);
+  // a correction too large for the amount to be right falls back to the rate
+  r = E.saveTrade(settle(['a'], { actualTwd: 32100 }), { qty: 20 }, 'a');
+  assert.equal(r.kept, null); near(r.trade.settlementTwd, 2000 * 32.1);
+  // nothing about the money changed: nothing is touched
+  r = E.saveTrade(settle(['b'], { actualTwd: 16050 }), { bucket: 'long' }, 'b');
+  assert.deepEqual([r.kept, r.trade.settlementTwd, r.trade.bucket], [null, 16050, 'long']);
+});
+
 test('a purchase fills one plan tranche, and deleting it opens the tranche again', () => {
   const db = dbWith({
     quotes: { VOO: { price: 630, currency: 'USD', asOf: '2026-10-14T05:00:00+08:00' } },

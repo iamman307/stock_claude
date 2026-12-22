@@ -146,8 +146,11 @@ ui('a trade can be corrected in place', async () => {
   await p.click('[data-act=trade][data-id=aaa]');
   await p.click('#sheet .btn-primary');
   assert.equal(await p.run(() => document.getElementById('sheet').querySelector('form').elements.note.value), 'imported note');
+  const preview = () => p.run(() => document.getElementById('tradePreview').innerText);
+  await p.fill({ price: 100.2 });
+  assert.match(await preview(), /銀行金額維持 NT\$32,032，匯率改成 31\.9362/, 'a small correction does not change what the bank charged');
   await p.fill({ price: 105.5 });
-  assert.match(await p.run(() => document.getElementById('tradePreview').innerText), /原本是 NT\$32,032/);
+  assert.match(await preview(), /從 NT\$32,032 變成 NT\$33,792.*取消核銷/, 'a large one says that the amount will change');
   await p.submit();
   assert.equal(await sheetOpen(p), false);
   const db = await stored(p), t = db.trades.find(x => x.id === 'aaa');
